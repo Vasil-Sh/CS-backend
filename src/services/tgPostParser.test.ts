@@ -94,3 +94,11 @@ describe('replies and result marks', () => {
     expect(resultMark('✅ '.repeat(3) + 'Длинный текст прогноза на матч '.repeat(8))).toBe(null);
   });
 });
+
+describe('pick named without the generic word', () => {
+  it('«Перемога Liquid» under a «Team Liquid vs Team Yandex» header is Liquid, not the team named last', () => {
+    const at = new Date().toISOString();
+    const p = parseTgPost('Dota 2\nTeam Liquid vs Team Yandex\nПеремога Liquid @1.55', at, [{ id: 'm1', game: 'dota2', team1: 'Team Liquid', team2: 'Team Yandex', start: at }]);
+    expect(p.kind === 'bet' && p.pick).toBe('Team Liquid');
+  });
+});

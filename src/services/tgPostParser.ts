@@ -51,9 +51,12 @@ function teamAt1(text: string, names: string[]): number[] {
     if (!nw) continue;
     const needle = nw.length <= 3 || k.length <= 3 ? ` ${nw} ` : nw;
     for (let i = w.indexOf(needle); i >= 0; i = w.indexOf(needle, i + 1)) out.push(i);
+    // the name without its generic word («Team Liquid» → «liquid»): «Перемога Liquid» names the team even when the header spells it in full
+    const short = words(n.replace(/\b(esports|gaming|team|academy|acad)\b/gi, ' ')).trim();
+    if (short && short !== nw && short.length >= 4) for (let i = w.indexOf(` ${short} `); i >= 0; i = w.indexOf(` ${short} `, i + 1)) out.push(i + 1);
     if (!out.length && k.length >= 4 && compact.includes(k)) out.push(10_000 + compact.indexOf(k)); // «NatusVincere» written together
   }
-  return out.sort((x, y) => x - y);
+  return [...new Set(out)].sort((x, y) => x - y);
 }
 // a name token: letters/digits (Latin, or Cyrillic team names), not a score, odds or a word of the ticket
 const NAME_TOKEN = /^[\p{L}\d][\p{L}\d.'&!_-]*$/u;

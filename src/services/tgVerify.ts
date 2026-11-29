@@ -102,6 +102,12 @@ async function findFinished(matchId: string | null, team1: string, team2: string
   if (matchId && !matchId.startsWith('tg:')) {
     const r = (await pool.query<Hist>(`SELECT match_id, team1, team2, score1, score2, to_char(date, 'YYYY-MM-DD') AS date FROM matches_history WHERE match_id = $1 AND status = 'finished'`, [matchId])).rows[0];
     if (r) return { h: r, flip: pairOf(team1, team2, r.team1, r.team2) === -1 };
+    // the tip's own match is known and not over yet (live, ahead): no other meeting of the same pair settles it —
+    // an earlier Liquid — Yandex 2:0 once settled a live bet on today's match
+    const fm = feedMatches().find((x) => x.id === matchId);
+    if (fm && fm.status !== 'finished') return null;
+    if (fm?.status === 'finished') return fm.score1 != null && fm.score2 != null ? { h: { match_id: fm.id, team1: fm.team1, team2: fm.team2, score1: fm.score1, score2: fm.score2, date: fm.start.slice(0, 10) }, flip: pairOf(team1, team2, fm.team1, fm.team2) === -1 } : null;
+    if ((await pool.query('SELECT 1 FROM matches_history WHERE match_id = $1', [matchId])).rowCount) return null; // in history, not finished
   }
   const rows = (await pool.query<Hist>(`SELECT match_id, team1, team2, score1, score2, to_char(date, 'YYYY-MM-DD') AS date FROM matches_history WHERE status = 'finished' AND date BETWEEN $1::date - 1 AND $1::date + 3 ORDER BY date`, [day])).rows;
   for (const r of rows) { const o = pairOf(team1, team2, r.team1, r.team2); if (o) return { h: r, flip: o === -1 }; }
@@ -234,6 +240,10 @@ export async function dedupeTips(): Promise<number> {
 /** Every tip not checked yet: our result, the score; the channel's result where it gave none; a mismatch where it differs. */
 export async function verifyTips(): Promise<number> {
   await dedupeTips().catch((e) => console.warn('[tg] dedupe:', (e as Error).message));
+  // a result we set while the tip's own match is still live or ahead came from another meeting of the pair: undone, checked again at the end
+  const open = feedMatches().filter((m) => m.status !== 'finished').map((m) => m.id);
+  if (open.length) await pool.query(`UPDATE tg_posts SET our_result = NULL, score = NULL, mismatch = false, result = CASE WHEN settled_by = 'ours' THEN NULL ELSE result END,
+      settled_by = CASE WHEN settled_by = 'ours' THEN NULL ELSE settled_by END WHERE kind = 'bet' AND our_result IS NOT NULL AND match_id = ANY($1::text[]) AND posted_at > now() - interval '3 days'`, [open]);
   const { rows } = await pool.query<{ handle: string; post_id: number; match_id: string | null; market: string; pick: string | null; team1: string; team2: string; game: string | null; day: string; result: string | null; legs: Leg[] | null }>(
     `SELECT handle, post_id, match_id, market, pick, team1, team2, game, to_char(posted_at AT TIME ZONE 'Europe/Kyiv', 'YYYY-MM-DD') AS day, result, legs FROM tg_posts
       WHERE kind = 'bet' AND our_result IS NULL AND posted_at > now() - interval '120 days' AND (team1 IS NOT NULL OR legs IS NOT NULL) ORDER BY posted_at LIMIT 400`);
