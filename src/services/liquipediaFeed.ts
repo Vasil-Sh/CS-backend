@@ -184,6 +184,24 @@ export function parseTicker(html: string, game: 'cs2' | 'dota2', now = Date.now(
   return [...seen.values()].sort((a, z) => a.startDate.localeCompare(z.startDate));
 }
 
+// ── 429: Liquipedia asks us to slow down. Every caller (ticker, pages, maps, backfill) pauses together,
+//    honouring Retry-After, else 10 → 20 → 40 → 60 min; a good answer resets the ladder. ──
+let coolUntil = 0, strikes = 0;
+export const liquipediaCoolUntil = () => (coolUntil > Date.now() ? coolUntil : 0);
+const kyivHm = (ms: number) => new Date(ms).toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Kyiv' });
+async function lpFetch(url: string, init: RequestInit): Promise<Response> {
+  if (coolUntil > Date.now()) return new Response(null, { status: 429, statusText: 'cooling' });
+  const res = await fetch(url, init);
+  if (res.status === 429) {
+    strikes = Math.min(strikes + 1, 4);
+    const ra = Number(res.headers.get('retry-after'));
+    const ms = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 3_600_000) : Math.min(10 * 60_000 * 2 ** (strikes - 1), 3_600_000);
+    coolUntil = Date.now() + ms;
+    console.warn(`[liquipedia] HTTP 429 — pausing every Liquipedia call until ${kyivHm(coolUntil)} (strike ${strikes})`);
+  } else if (res.ok) strikes = 0;
+  return res;
+}
+
 // ── One limiter for every Liquipedia call ──
 let lastCall = 0;
 let queue: Promise<unknown> = Promise.resolve();
@@ -315,8 +333,8 @@ async function fetchTicker(game: 'cs2' | 'dota2'): Promise<{ list: TipsGgMatch[]
 async function fetchPage(game: 'cs2' | 'dota2', page: string): Promise<PageResult> {
   const url = `https://liquipedia.net/${WIKI[game]}/api.php?${new URLSearchParams({ action: 'parse', page, format: 'json', prop: 'text' })}`;
   try {
-    const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
-    if (!res.ok) { console.warn(`[liquipedia] ${game} ${page} → HTTP ${res.status}`); return { why: `HTTP ${res.status}`, transient: res.status === 429 || res.status >= 500 }; }
+    const res = await lpFetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
+    if (!res.ok) { console.warn(`[liquipedia] ${game} ${page} → HTTP ${res.status}`); return { why: res.status === 429 ? `HTTP 429 · Liquipedia просить паузу, повтор о ${kyivHm(coolUntil || Date.now())}` : `HTTP ${res.status}`, transient: res.status >= 500 }; }
     const json: any = await res.json();
     if (json?.error) { console.warn(`[liquipedia] ${game} ${page} → ${json.error.code}: ${json.error.info}`); return { why: `API: ${json.error.code}`, transient: false }; }
     const html: string = typeof json?.parse?.text === 'string' ? json.parse.text : json?.parse?.text?.['*'] || '';
@@ -370,7 +388,7 @@ export function parseResults(html: string): { team1: string; team2: string; scor
 
 /** Once an hour: finished matches still without a score, looked up on their tournament page (≤ 3 pages a run). */
 async function backfillScores(game: 'cs2' | 'dota2'): Promise<void> {
-  if (Date.now() - (lastBackfill[game] || 0) < BACKFILL_EVERY_MS || isOpen(LIQUIPEDIA_PARSER)) return;
+  if (Date.now() - (lastBackfill[game] || 0) < BACKFILL_EVERY_MS || isOpen(LIQUIPEDIA_PARSER) || coolUntil > Date.now()) return;
   const data = mem[game]?.data || [];
   // also a match the ticker never marked finished (still «live» / «upcoming» 6 h after its start): its result is on the tournament page
   const todo = data.filter((m) => (noScore(m) || stuck(m)) && m.tournamentPage && Date.parse(m.startDate) < Date.now() - BACKFILL_AFTER_MS);
@@ -382,7 +400,7 @@ async function backfillScores(game: 'cs2' | 'dota2'): Promise<void> {
     const url = `https://liquipedia.net/${WIKI[game]}/api.php?${new URLSearchParams({ action: 'parse', page, format: 'json', prop: 'text' })}`;
     const html = await limited(async () => {
       try {
-        const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
+        const res = await lpFetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
         if (!res.ok) return '';
         const json: any = await res.json();
         return typeof json?.parse?.text === 'string' ? json.parse.text : json?.parse?.text?.['*'] || '';
@@ -500,7 +518,7 @@ export function parseSchedule(html: string, game: 'cs2' | 'dota2', page: string,
 /** Every 20 min: the 2 tournament pages read longest ago among the tournaments the ticker shows as upcoming or live
  *  (the higher tier first), each page at most once an hour. */
 async function refreshPages(game: 'cs2' | 'dota2'): Promise<void> {
-  if ((await loadPagesMode()) === 'off' || isNight() || Date.now() - (lastPages[game] || 0) < PAGES_EVERY_MS || isOpen(LIQUIPEDIA_PARSER)) return;
+  if ((await loadPagesMode()) === 'off' || isNight() || Date.now() - (lastPages[game] || 0) < PAGES_EVERY_MS || isOpen(LIQUIPEDIA_PARSER) || coolUntil > Date.now()) return;
   lastPages[game] = Date.now();
   await hydratePages(game);
   const data = mem[game]?.data || [];
@@ -518,7 +536,7 @@ async function refreshPages(game: 'cs2' | 'dota2'): Promise<void> {
     const url = `https://liquipedia.net/${WIKI[game]}/api.php?${new URLSearchParams({ action: 'parse', page, format: 'json', prop: 'text' })}`;
     const html = await limited(async () => {
       try {
-        const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
+        const res = await lpFetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
         if (!res.ok) return '';
         const json: any = await res.json();
         return typeof json?.parse?.text === 'string' ? json.parse.text : json?.parse?.text?.['*'] || '';
@@ -630,7 +648,7 @@ export async function fetchMatchMaps(matchPage: string): Promise<{ map: string; 
   const url = `https://liquipedia.net/${WIKI.cs2}/api.php?${new URLSearchParams({ action: 'parse', page: matchPage, format: 'json', prop: 'text' })}`;
   const html = await limited(async () => {
     try {
-      const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
+      const res = await lpFetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
       if (!res.ok) return '';
       const json: any = await res.json();
       return typeof json?.parse?.text === 'string' ? json.parse.text : json?.parse?.text?.['*'] || '';
@@ -644,7 +662,7 @@ export async function fetchTournamentMaps(game: 'cs2' | 'dota2', page: string): 
   if (isOpen(LIQUIPEDIA_PARSER)) return [];
   const load = (p: string) => limited(async () => {
     try {
-      const res = await fetch(`https://liquipedia.net/${WIKI[game]}/api.php?${new URLSearchParams({ action: 'parse', page: p, format: 'json', prop: 'text' })}`, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
+      const res = await lpFetch(`https://liquipedia.net/${WIKI[game]}/api.php?${new URLSearchParams({ action: 'parse', page: p, format: 'json', prop: 'text' })}`, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
       if (!res.ok) return '';
       const json: any = await res.json();
       return typeof json?.parse?.text === 'string' ? json.parse.text : json?.parse?.text?.['*'] || '';
@@ -679,7 +697,7 @@ export function parseTournamentMaps(html: string): { team1: string; team2: strin
 const MAPS_EVERY_MS = 3 * 60_000;
 let lastMaps = 0, mapsTurn = 0;
 async function refreshMaps(game: 'cs2' | 'dota2'): Promise<void> {
-  if (game !== 'cs2' || Date.now() - lastMaps < MAPS_EVERY_MS || isOpen(LIQUIPEDIA_PARSER)) return;
+  if (game !== 'cs2' || Date.now() - lastMaps < MAPS_EVERY_MS || isOpen(LIQUIPEDIA_PARSER) || coolUntil > Date.now()) return;
   const data = mem[game]?.data || [];
   const live = data.filter((m) => m.status === 'live' && m.matchPage);
   if (!live.length) return;
@@ -691,7 +709,7 @@ async function refreshMaps(game: 'cs2' | 'dota2'): Promise<void> {
     const url = `https://liquipedia.net/${WIKI[game]}/api.php?${new URLSearchParams({ action: 'parse', page: m.matchPage!, format: 'json', prop: 'text' })}`;
     const html = await limited(async () => {
       try {
-        const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
+        const res = await lpFetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
         if (!res.ok) return '';
         const json: any = await res.json();
         return typeof json?.parse?.text === 'string' ? json.parse.text : json?.parse?.text?.['*'] || '';
@@ -732,7 +750,7 @@ export async function fetchLiquipediaMatches(game: 'cs2' | 'dota2'): Promise<Tip
   const busy = cached?.data.some((m) => m.status === 'live' || (m.status === 'upcoming' && Date.parse(m.startDate) < Date.now() + 15 * 60_000));
   const every = isNight() && !busy ? Math.max(REFRESH_MS, NIGHT_REFRESH_MS) : REFRESH_MS;
   const fresh = cached && (Date.now() - cached.at < every || (cached.data.length > 0 && Date.now() - STARTED_AT < START_DELAY_MS));
-  if (fresh || isOpen(LIQUIPEDIA_PARSER) || Date.now() - (failedAt[game] || 0) < FAIL_BACKOFF_MS) {
+  if (fresh || isOpen(LIQUIPEDIA_PARSER) || coolUntil > Date.now() || Date.now() - (failedAt[game] || 0) < FAIL_BACKOFF_MS) {
     void backfillScores(game).catch((e) => console.warn(`[liquipedia] ${game} backfill failed:`, (e as Error).message));
     void refreshMaps(game).catch((e) => console.warn(`[liquipedia] ${game} maps failed:`, (e as Error).message));
     void refreshPages(game).catch((e) => console.warn(`[liquipedia] ${game} pages failed:`, (e as Error).message));
