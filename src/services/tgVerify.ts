@@ -13,6 +13,8 @@ type Res = 'Win' | 'Loss';
 export interface FeedMatch { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; status: string; score1: number | null; score2: number | null; maps?: { score1: number | null; score2: number | null }[]; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null }
 
 /** Today's / tomorrow's / live matches of our feed (the caches the matches screen reads). */
+/** Not finished 12 h after its start: the feed lost it — not «live» any more (its result comes from the history). */
+const stale = (m: { status?: string; startDate?: string | null }) => m.status !== 'finished' && !!m.startDate && Date.parse(m.startDate) < Date.now() - 12 * 3_600_000;
 export function feedMatches(): FeedMatch[] {
   const out: FeedMatch[] = [];
   for (const game of ['cs2', 'dota2'] as const) {
@@ -20,7 +22,7 @@ export function feedMatches(): FeedMatch[] {
     try {
       if (!existsSync(f)) continue;
       const data = JSON.parse(readFileSync(f, 'utf8')).data as { id: string; nameTeam1: string; nameTeam2: string; startDate?: string | null; date: string; status?: string; score1?: number | null; score2?: number | null; maps?: FeedMatch['maps']; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null }[];
-      for (const m of data || []) if (m?.id && m.nameTeam1 && m.nameTeam2) out.push({ id: String(m.id), game, team1: m.nameTeam1, team2: m.nameTeam2, start: m.startDate || `${m.date}T12:00:00Z`, status: m.status || 'upcoming', score1: m.score1 ?? null, score2: m.score2 ?? null, maps: m.maps, coeff1: m.coeff1 ?? null, coeff2: m.coeff2 ?? null, matchPage: m.matchPage ?? null, tournamentPage: m.tournamentPage ?? null });
+      for (const m of data || []) if (m?.id && m.nameTeam1 && m.nameTeam2) out.push({ id: String(m.id), game, team1: m.nameTeam1, team2: m.nameTeam2, start: m.startDate || `${m.date}T12:00:00Z`, status: stale(m) ? 'stale' : m.status || 'upcoming', score1: m.score1 ?? null, score2: m.score2 ?? null, maps: m.maps, coeff1: m.coeff1 ?? null, coeff2: m.coeff2 ?? null, matchPage: m.matchPage ?? null, tournamentPage: m.tournamentPage ?? null });
     } catch { /* skipped */ }
   }
   return out;

@@ -287,7 +287,7 @@ tg.get('/admin/tg-posts/matches', requireAuth, requireAdmin, async (c) => {
   const feed = new Map(feedMatches().map((m) => [m.id, m]));
   const list = all.filter((m) => !q || `${m.team1} ${m.team2} ${(m.aliases1 || []).join(' ')} ${(m.aliases2 || []).join(' ')}`.toLowerCase().includes(q))
     .sort((a, b) => Math.abs(Date.parse(a.start) - Date.now()) - Math.abs(Date.parse(b.start) - Date.now())).slice(0, 20)
-    .map(({ id, game, team1, team2, start }) => ({ id, game, team1, team2, start, status: feed.get(id)?.status || (Date.parse(start) < Date.now() - 6 * 3_600_000 ? 'finished' : 'upcoming') }));
+    .map(({ id, game, team1, team2, start }) => ({ id, game, team1, team2, start, status: (feed.get(id)?.status !== 'stale' && feed.get(id)?.status) || (Date.parse(start) < Date.now() - 6 * 3_600_000 ? 'finished' : 'upcoming') }));
   return c.json({ matches: list });
 });
 

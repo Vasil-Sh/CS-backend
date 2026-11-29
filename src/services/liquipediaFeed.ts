@@ -212,6 +212,10 @@ function readCache(game: 'cs2' | 'dota2'): Cached | null {
   return null;
 }
 const noScore = (m: TipsGgMatch) => m.status === 'finished' && (m.score1 == null || m.score2 == null);
+/** Never marked finished by the ticker, 6 h after its start. */
+const stuck = (m: TipsGgMatch) => m.status !== 'finished' && Date.parse(m.startDate) < Date.now() - 6 * 3_600_000;
+/** Maps to win the series: BO1 → 1, BO3 → 2, BO5 → 3. */
+const winsNeeded = (type?: string | null) => { const n = Number(String(type || '').replace(/\D/g, '')) || 1; return Math.ceil(n / 2); };
 
 function writeCache(game: 'cs2' | 'dota2', fresh: TipsGgMatch[]): TipsGgMatch[] {
   // The ticker drops a match soon after it ends: keep today's finished ones we already had, so «матчів сьогодні» does not shrink —
@@ -224,6 +228,8 @@ function writeCache(game: 'cs2' | 'dota2', fresh: TipsGgMatch[]): TipsGgMatch[] 
   for (const m of fresh) {
     const o = old.get(m.id);
     if (noScore(m) && o && !noScore(o)) { m.score1 = o.score1; m.score2 = o.score2; }
+    // closed from the tournament page while the ticker still shows it unfinished: it stays closed
+    if (o?.status === 'finished' && m.status !== 'finished' && o.score1 != null && o.score2 != null && stuck(m)) { m.status = 'finished'; m.score1 = o.score1; m.score2 = o.score2; }
     if (o?.maps && !m.maps) m.maps = o.maps; // map scores come from the match page, not the ticker
   }
   const data = kept.length ? [...fresh, ...kept].sort((a, b) => Date.parse(a.startDate) - Date.parse(b.startDate)) : fresh;
@@ -366,7 +372,8 @@ export function parseResults(html: string): { team1: string; team2: string; scor
 async function backfillScores(game: 'cs2' | 'dota2'): Promise<void> {
   if (Date.now() - (lastBackfill[game] || 0) < BACKFILL_EVERY_MS || isOpen(LIQUIPEDIA_PARSER)) return;
   const data = mem[game]?.data || [];
-  const todo = data.filter((m) => noScore(m) && m.tournamentPage && Date.parse(m.startDate) < Date.now() - BACKFILL_AFTER_MS);
+  // also a match the ticker never marked finished (still «live» / «upcoming» 6 h after its start): its result is on the tournament page
+  const todo = data.filter((m) => (noScore(m) || stuck(m)) && m.tournamentPage && Date.parse(m.startDate) < Date.now() - BACKFILL_AFTER_MS);
   if (!todo.length) return;
   lastBackfill[game] = Date.now();
   const pages = [...new Set(todo.map((m) => m.tournamentPage!))].slice(0, BACKFILL_PAGES);
@@ -387,9 +394,12 @@ async function backfillScores(game: 'cs2' | 'dota2'): Promise<void> {
       const a = tk(m.nameTeam1), b = tk(m.nameTeam2);
       const r = results.find((x) => (tk(x.team1) === a && tk(x.team2) === b) || (tk(x.team1) === b && tk(x.team2) === a));
       if (!r) continue;
+      // a stuck match is closed only by a decided series on Liquipedia's page (BO3: 2 maps won), never by a partial score
+      if (stuck(m) && Math.max(r.score1, r.score2) < winsNeeded(m.type)) continue;
       const same = tk(r.team1) === a;
       m.score1 = same ? r.score1 : r.score2;
       m.score2 = same ? r.score2 : r.score1;
+      if (stuck(m)) m.status = 'finished';
       filled++;
     }
   }
