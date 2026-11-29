@@ -45,7 +45,11 @@ async function call<T>(path: string, body?: unknown): Promise<T> {
     method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(20_000),
     headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined,
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    // what Azuro said, so the log shows the cause (a renamed filter, a moved path), not a bare code
+    const said = (await res.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 90);
+    throw Object.assign(new Error(`HTTP ${res.status} · ${path.split('?')[0]}${said ? ` · ${said}` : ''}`), { status: res.status });
+  }
   return (await res.json()) as T;
 }
 
@@ -101,12 +105,26 @@ export async function refreshAzuro(force = false): Promise<void> {
     await hydrate();
     const now = Date.now();
     if (!force && (now - cache.at < EVERY_MS || now - cache.failedAt < 30 * 60_000)) return;
-    const games: AzGame[] = [];
-    for (let page = 1; page <= 5; page++) {
-      const r = await call<{ games?: AzGame[]; totalPages?: number }>(`/games-by-filters?${new URLSearchParams({ environment: ENV, gameState: 'Prematch', sportHub: 'esports', orderBy: 'startsAt', orderDirection: 'asc', perPage: '100', page: String(page) })}`);
-      games.push(...(r.games || []));
-      if (!r.totalPages || page >= r.totalPages) break;
+    // the filters Azuro takes have changed before: the usual ones first, then looser ones (games filtered by sport here) — a 404 moves on
+    const variants: Record<string, string>[] = [
+      { environment: ENV, gameState: 'Prematch', sportHub: 'esports', orderBy: 'startsAt', orderDirection: 'asc' },
+      { environment: ENV, gameState: 'Prematch', orderBy: 'startsAt', orderDirection: 'asc' },
+      { environment: ENV, gameState: 'Prematch' },
+      { environment: ENV },
+    ];
+    let games: AzGame[] = [], lastErr: unknown = null, used = -1;
+    for (let v = 0; v < variants.length && used < 0; v++) {
+      try {
+        const got: AzGame[] = [];
+        for (let page = 1; page <= (v ? 10 : 5); page++) {
+          const r = await call<{ games?: AzGame[]; totalPages?: number }>(`/games-by-filters?${new URLSearchParams({ ...variants[v], perPage: '100', page: String(page) })}`);
+          got.push(...(r.games || []));
+          if (!r.totalPages || page >= r.totalPages) break;
+        }
+        games = got.filter((g) => !g.state || /prematch|created|active/i.test(g.state)); used = v;
+      } catch (e) { lastErr = e; if ((e as { status?: number }).status !== 404 && (e as { status?: number }).status !== 400) throw e; }
     }
+    if (used < 0) throw lastErr;
     const ours = games.filter((g) => azGame(g.sport) && (g.participants?.length ?? 0) === 2 && Number(g.startsAt) * 1000 < now + 4 * 24 * H);
     cache.sports = [...new Set(games.map((g) => g.sport?.name || g.sport?.slug || '?'))];
     const conds: AzCondition[] = [];
@@ -126,7 +144,7 @@ export async function refreshAzuro(force = false): Promise<void> {
     }
     cache.matches = mergeAz(cache.matches, fresh, now);
     cache.at = now;
-    recordSuccess(AZURO_PARSER, `коефіцієнти CS2 і Dota 2 · ${fresh.length} матчів, з «Переможцем» ${fresh.filter((m) => m.c1 != null).length}`);
+    recordSuccess(AZURO_PARSER, `коефіцієнти CS2 і Dota 2 · ${fresh.length} матчів, з «Переможцем» ${fresh.filter((m) => m.c1 != null).length}${used ? ' · без фільтра esports (Azuro змінив фільтри)' : ''}`);
   } catch (e) {
     cache.failedAt = Date.now();
     const why = (e as Error).name === 'TimeoutError' ? 'не відповів за 20 с' : (e as Error).message;
