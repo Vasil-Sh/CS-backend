@@ -111,7 +111,10 @@ async function readPost(ctx: Ctx, post: PagePost): Promise<Read> {
     hash = h;
     if (hash) {
       // the same slip posted again (here or in another channel): its answer, not a new request — unless the admin found it wrong
-      const hit = (await pool.query<{ ai_raw: AiTip }>(`SELECT ai_raw FROM tg_posts WHERE img_hash = $1 AND ai_raw IS NOT NULL AND NOT ai_wrong AND read_by IN ('ai', 'slip') ORDER BY posted_at DESC LIMIT 1`, [hash])).rows[0];
+      // only with the same caption: channels reuse one picture (a team's banner) for different tips written in the caption,
+      // and a reading the admin found wrong or fixed is never reused
+      const hit = (await pool.query<{ ai_raw: AiTip; text: string | null }>(`SELECT ai_raw, text FROM tg_posts WHERE img_hash = $1 AND ai_raw IS NOT NULL AND NOT ai_wrong AND read_wrong IS NOT TRUE AND fixed_by IS NULL
+          AND read_by IN ('ai', 'slip') ORDER BY posted_at DESC LIMIT 5`, [hash])).rows.find((r) => sameCaption(r.text, post.text));
       if (hit) { ai = { ...hit.ai_raw, by: 'вже читали цей скрін' }; readBy = 'cache'; saved.cache++; }
     }
     if (!ai && post.photos.length) {
@@ -157,6 +160,11 @@ async function readPost(ctx: Ctx, post: PagePost): Promise<Read> {
   if (sb) return { ocr: `Квиток прочитано OCR без ШІ: ${sb.market}${sb.pick ? ` · ${sb.pick}` : ''} @${sb.odds}\n${ocr}`, full: '', slip, readBy: 'slip', hash, parsed: sb, ocrBy };
   return { ocr, full: [post.text, ocr].filter(Boolean).join('\n'), readBy: 'ocr', hash, slip, ocrBy };
 }
+/** The same caption, give or take spaces, case, emoji and punctuation (a reposted slip keeps its words). */
+export const sameCaption = (a: string | null | undefined, b: string | null | undefined) => {
+  const n = (x: string | null | undefined) => (x || '').toLowerCase().replace(/[^\p{L}\p{N}.,+-]+/gu, ' ').trim();
+  return n(a) === n(b);
+};
 /** Requests not spent since the start: posts sorted by rules, by a channel's template, slips read before (shown in the admin). */
 export const saved = { rules: 0, template: 0, cache: 0, slip: 0, caption: 0, since: new Date().toISOString() };
 
