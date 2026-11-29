@@ -63,19 +63,20 @@ export interface Pick {
   p1: number; elo: number | null; rank: number | null; market: number | null; pm: number | null; tg: number | null;
   verdict: Verdict; side: 1 | 2 | null; edge: number | null; flags: string[];
   /** The price the verdict is about: the bookmakers', or Polymarket's when no bookmaker priced it. */
-  price: { c1: number; c2: number; src: 'book' | 'pm' } | null;
+  price: { c1: number; c2: number; src: 'book' | 'azuro' | 'pm' } | null;
 }
 export interface PickInput {
   elo: number | null; eloGames: [number, number]; rank1?: number | null; rank2?: number | null;
   coeff1: number | null; coeff2: number | null; open1?: number | null; open2?: number | null;
-  pm1?: number | null; pm2?: number | null; tg1?: number | null; tg2?: number | null; tgChannels?: number;
+  pm1?: number | null; pm2?: number | null; az1?: number | null; az2?: number | null; tg1?: number | null; tg2?: number | null; tgChannels?: number;
   type?: string | null; tier?: string | null;
 }
 /** Value: our chance makes the price pay (≥ 5 % expected, chance ≥ 40 %). Safe: a 70 %+ chance at a price that is not too low.
  *  («safe» is a fair price, at most ~2 % under our chance — the bookmaker's margin; it is not a profit by itself)
  *  Risks cut a match out: little history, the sources far apart, a bigger move of the price; a BO1 and a low tier are never «safe». */
 export function pick(x: PickInput, w: Record<Source, number> = DEFAULT_WEIGHTS): Pick {
-  const market = devig(x.coeff1, x.coeff2), pm = devig(x.pm1, x.pm2), tg = (x.tgChannels ?? 0) >= 2 ? devig(x.tg1, x.tg2) : null;
+  // the bookmakers' market: the odds feed's, else Azuro's (an on-chain bookmaker)
+  const market = devig(x.coeff1, x.coeff2) ?? devig(x.az1, x.az2), pm = devig(x.pm1, x.pm2), tg = (x.tgChannels ?? 0) >= 2 ? devig(x.tg1, x.tg2) : null;
   const elo = Math.min(...x.eloGames) >= 5 ? x.elo : null, rank = rankChance(x.rank1, x.rank2);
   const p1 = blend({ market, elo, rank, pm, tg }, w) ?? 0.5;
   const flags: string[] = [];
@@ -89,10 +90,12 @@ export function pick(x: PickInput, w: Record<Source, number> = DEFAULT_WEIGHTS):
   const low = x.tier === 'C' || x.tier === 'D';
   if (low) flags.push('низький тір');
   const price = x.coeff1 && x.coeff2 && x.coeff1 > 1 && x.coeff2 > 1 ? { c1: x.coeff1, c2: x.coeff2, src: 'book' as const }
+    : x.az1 && x.az2 && x.az1 > 1 && x.az2 > 1 ? { c1: x.az1, c2: x.az2, src: 'azuro' as const }
     : x.pm1 && x.pm2 && x.pm1 > 1 && x.pm2 > 1 ? { c1: x.pm1, c2: x.pm2, src: 'pm' as const } : null;
   const out = { p1, elo, rank, market, pm, tg, price, flags };
   if (!price) return { ...out, verdict: 'none', side: null, edge: null };
   if (price.src === 'pm') flags.push('ціна Polymarket');
+  if (price.src === 'azuro') flags.push('ціна Azuro');
   // a price is only judged against a chance that is not that same price: Polymarket's alone tells nothing about Polymarket
   if (srcs.length < 2) return { ...out, verdict: 'skip', side: null, edge: null };
   const e1 = p1 * price.c1 - 1, e2 = (1 - p1) * price.c2 - 1;
@@ -165,7 +168,7 @@ export async function snapshotPredictions(game: Game, list: TipsGgMatch[]): Prom
     const r = pick({
       elo: ra != null && rb != null ? eloChance(ra, rb) : null, eloGames: [book.games.get(a) || 0, book.games.get(b) || 0], rank1: m.positionTeam1, rank2: m.positionTeam2,
       coeff1: m.coeff1, coeff2: m.coeff2, open1: m.openCoeff1, open2: m.openCoeff2,
-      pm1: m.pmCoeff1, pm2: m.pmCoeff2, tg1: m.tgCoeff1, tg2: m.tgCoeff2, tgChannels: m.tgChannels, type: m.type, tier: m.tier,
+      pm1: m.pmCoeff1, pm2: m.pmCoeff2, az1: m.azCoeff1, az2: m.azCoeff2, tg1: m.tgCoeff1, tg2: m.tgCoeff2, tgChannels: m.tgChannels, type: m.type, tier: m.tier,
     }, w);
     await pool.query(
       `INSERT INTO predictions (match_id, game, team1, team2, start_at, match_type, tier, tournament, p1, first_p1, elo_p1, market_p1, pm_p1, tg_p1, coeff1, coeff2, verdict, side, edge, flags, rank_p1, price_src)

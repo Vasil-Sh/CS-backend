@@ -21,6 +21,7 @@ import { checkScores, loadScoreCheck, type Report } from './scoreCheck';
 import { pandascoreEnabled, pandascoreMatches, refreshPandaScore } from './pandascoreFeed';
 import { addPolymarket, polymarketEnabled, polymarketMatches, refreshPolymarket } from './polymarketFeed';
 import { addTgMarket } from './tgMarket';
+import { addAzuro, azuroEnabled, azuroMatches, refreshAzuro } from './azuroFeed';
 import { settlePredictions, snapshotPredictions } from './predictor';
 import { pool } from '../db/client';
 
@@ -229,6 +230,8 @@ async function newFeed(game: 'cs2' | 'dota2', spendOddsPapi: boolean): Promise<T
   else if (lp.length) { matched[game] = 0; misses[game] = []; }
   // Polymarket's prices next to the bookmakers' (they replace none of them)
   if (polymarketEnabled()) { const resolve = await aliasResolver(game); addPolymarket(list, polymarketMatches(game), (a, b) => sameOrShort(a, b, resolve), game); }
+  // Azuro's odds (an on-chain bookmaker protocol), next to the others
+  if (azuroEnabled()) { const resolve = await aliasResolver(game); addAzuro(list, azuroMatches(game), (a, b) => sameOrShort(a, b, resolve), game); }
   // the Telegram channels' prices from their tips (read from posts and slips)
   { const resolve = await aliasResolver(game); await addTgMarket(list, (a, b) => sameOrShort(a, b, resolve)).catch(() => 0); }
   // still «—:—» 6 h after the start, and Liquipedia's tournament page did not help: ask OddsPapi (≤ 5 a day)
@@ -255,6 +258,7 @@ export async function fetchTodayMatches(game: 'dota2' | 'cs2'): Promise<TipsGgMa
   if (game === 'cs2' && citoEnabled()) void refreshCito().catch(() => {}); // no-op unless its share of the month is due
   if (pandascoreEnabled()) void refreshPandaScore().catch(() => {}); // no-op unless 10 min have passed
   if (polymarketEnabled()) void refreshPolymarket().catch(() => {}); // no-op unless 15 min have passed
+  if (azuroEnabled()) void refreshAzuro().catch(() => {}); // no-op unless 15 min have passed
   const today = new Date().toISOString().slice(0, 10);
   const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
   return (await newFeed(game, false)).filter((m) => m.date === today || m.date === yesterday);

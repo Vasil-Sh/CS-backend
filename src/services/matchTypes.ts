@@ -44,6 +44,11 @@ export interface TipsGgMatch {
   pmCoeff2?: number | null;
   pmClose1?: number | null;
   pmClose2?: number | null;
+  /** Azuro (an on-chain bookmaker protocol): its Match Winner odds now and the last ones before the start. */
+  azCoeff1?: number | null;
+  azCoeff2?: number | null;
+  azClose1?: number | null;
+  azClose2?: number | null;
   /** «Ринок Telegram»: the channels' median price on each team (pre-match Match Winner tips) and how many channels priced it. */
   tgCoeff1?: number | null;
   tgCoeff2?: number | null;

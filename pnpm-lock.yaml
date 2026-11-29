@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@azuro-org/dictionaries':
+        specifier: 3.0.29
+        version: 3.0.29
       '@google/generative-ai':
         specifier: ^0.24.1
         version: 0.24.1
@@ -101,6 +104,10 @@ importers:
         version: 2.1.9(@types/node@22.20.1)
 
 packages:
+
+  '@azuro-org/dictionaries@3.0.29':
+    resolution: {integrity: sha512-FOeigrgHXB2rQHN0OLMTZwJ9Ud0O4YPgsRkWGmXW4DqVeIBlZ9JKgoSGrNfHpNpslBfIx1SSQAEv++f+VgDoVg==}
+    hasBin: true
 
   '@cryptography/aes@0.1.1':
     resolution: {integrity: sha512-PcYz4FDGblO6tM2kSC+VzhhK62vml6k6/YAkiWtyPvrgJVfnDRoHGDtKn5UiaRRUrvUTTocBpvc2rRgTCqxjsg==}
@@ -1769,6 +1776,9 @@ packages:
   minimatch@3.1.5:
     resolution: {integrity: sha512-VgjWUsnnT6n+NUk6eZq77zeFdpW2LWDzP6zFGrCbHXiYNul5Dzqk2HHQ5uFH2DNW5Xbp8+jVzaeNt94ssEEl4w==}
 
+  minimist@1.2.8:
+    resolution: {integrity: sha512-2yyAR8qBkN3YuheJanUpWC5U3bb5osDywNB8RzDVlDwDHbocAJveqqj1u8+SVD7jkWT4yvsHCpWqqWqAxb0zCA==}
+
   ms@2.0.0:
     resolution: {integrity: sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A==}
 
@@ -2256,6 +2266,10 @@ packages:
     resolution: {integrity: sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ==}
 
 snapshots:
+
+  '@azuro-org/dictionaries@3.0.29':
+    dependencies:
+      minimist: 1.2.8
 
   '@cryptography/aes@0.1.1': {}
 
@@ -3610,6 +3624,8 @@ snapshots:
   minimatch@3.1.5:
     dependencies:
       brace-expansion: 1.1.16
+
+  minimist@1.2.8: {}
 
   ms@2.0.0: {}
 
