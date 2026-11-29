@@ -263,9 +263,9 @@ tg.get('/admin/tg-sources/:handle/slips', requireAuth, requireAdmin, async (c) =
 
 /** GET /api/admin/tg-sources/:handle/posts — the channel's newest posts with what we made of them. */
 tg.get('/admin/tg-sources/:handle/posts', requireAuth, requireAdmin, async (c) => {
-  // ?filter=tips|slips|unknown and ?before=<posted_at> for «Показати ще»
+  // ?filter=tips|pending|slips|unknown and ?before=<posted_at> for «Показати ще»
   const f = c.req.query('filter'), before = c.req.query('before') || null, limit = 30;
-  const cond = f === 'tips' ? `AND kind = 'bet'` : f === 'slips' ? `AND stake IS NOT NULL` : f === 'unknown' ? `AND kind = 'unknown'` : '';
+  const cond = f === 'tips' ? `AND kind = 'bet'` : f === 'pending' ? `AND kind = 'bet' AND result IS NULL` : f === 'slips' ? `AND stake IS NOT NULL` : f === 'unknown' ? `AND kind = 'unknown'` : '';
   const { rows } = await pool.query(`SELECT ${postCols} FROM tg_posts WHERE handle = $1 ${cond} AND ($2::timestamptz IS NULL OR posted_at < $2::timestamptz) ORDER BY posted_at DESC LIMIT ${limit + 1}`, [c.req.param('handle'), before]);
   return c.json({ posts: withLive(rows.slice(0, limit).map(media(c))), more: rows.length > limit });
 });
