@@ -21,6 +21,7 @@ import { checkScores, loadScoreCheck, type Report } from './scoreCheck';
 import { pandascoreEnabled, pandascoreMatches, refreshPandaScore } from './pandascoreFeed';
 import { addPolymarket, polymarketEnabled, polymarketMatches, refreshPolymarket } from './polymarketFeed';
 import { addTgMarket } from './tgMarket';
+import { settlePredictions, snapshotPredictions } from './predictor';
 import { pool } from '../db/client';
 
 /** Kept for callers: the Liquipedia feed is the only one now. */
@@ -235,6 +236,8 @@ async function newFeed(game: 'cs2' | 'dota2', spendOddsPapi: boolean): Promise<T
   if (noScore.length) void requestScores(noScore.map((m) => m.oddsFixtureId!)).catch(() => {});
   // an opponent not decided yet («TBD», «TBDTBDTBD» saved from a tournament page before this check): not a match to show or bet on
   list = mergeSameTimeDuplicates(list.filter((m) => !isTbd(m.nameTeam1) && !isTbd(m.nameTeam2)));
+  // the predictor's journal: our chance for the next 48 h (every 10 min), the finished ones settled
+  void snapshotPredictions(game, list).then(() => settlePredictions()).catch((e) => console.warn('[predictor]', (e as Error).message));
   return game === 'dota2' ? withDotaScores(list) : list;
 }
 
