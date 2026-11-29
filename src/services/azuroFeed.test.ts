@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addAzuro, azGame, matchWinnerOdds, mergeAz, type AzMatch } from './azuroFeed';
+import { addAzuro, azGame, matchWinnerOdds, mergeAz, pickFeedPaths, type AzMatch } from './azuroFeed';
 import type { TipsGgMatch } from './matchTypes';
 
 describe('azuro', () => {
@@ -25,5 +25,10 @@ describe('azuro', () => {
     const ours = [{ nameTeam1: 'NAVI', nameTeam2: 'G2', startDate: '2026-11-29T15:30:00Z' } as TipsGgMatch];
     expect(addAzuro(ours, merged, (a, b) => a.toLowerCase() === b.toLowerCase(), 'cs2')).toBe(1);
     expect([ours[0].azCoeff1, ours[0].azCoeff2]).toEqual([1.9, 2.0]);
+  });
+  it('finds the moved feed paths in the API description', () => {
+    expect(pickFeedPaths(['/api/v1/public/bet/orders/ordinar', '/api/v1/public/market-manager/v2/games-by-filters', '/api/v1/public/market-manager/games-by-ids', '/api/v1/public/market-manager/v2/conditions-by-game-ids', '/api/v1/public/market-manager/conditions-state']))
+      .toEqual({ games: '/api/v1/public/market-manager/v2/games-by-filters', conds: '/api/v1/public/market-manager/v2/conditions-by-game-ids' });
+    expect(pickFeedPaths(['/feed/games', '/feed/games/{id}', '/feed/conditions/by-game-ids'])).toEqual({ games: '/feed/games', conds: '/feed/conditions/by-game-ids' });
   });
 });
