@@ -59,6 +59,14 @@ describe('OddsPapi → match', () => {
     expect(oddsTournaments(many)).toHaveLength(10);
   });
 
+  it('keeps tier-1/2 tournaments, drops tier-3/4, fills one call with unplaced ones only when short', () => {
+    const fx = (id: string, t: number, h: number) => fixture({ fixtureId: id, tournamentId: t, startTime: inHours(h) });
+    const list = [fx('a', 1, 3), fx('b', 2, 3), fx('c', 2, 4), fx('d', 3, 3), fx('e', 4, 3), fx('f', 5, 3)];
+    const tiers: Record<string, 'S' | 'A' | 'B' | 'C' | 'D' | null> = { a: 'S', b: 'B', c: 'B', d: 'C', e: 'D', f: null };
+    // S first, then B; C/D never; one unplaced (5) added as the tier-1/2 ones fill less than one call
+    expect(oddsTournaments(list, Date.now(), 10, (f) => tiers[f.fixtureId as string])).toEqual([1, 2, 5]);
+  });
+
   it('finds full-match winner markets by name, not map or handicap ones', () => {
     const rows = [
       { marketId: 171, marketName: 'Winner', sportId: 17 },

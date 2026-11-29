@@ -10,7 +10,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import type { TipsGgMatch } from './matchTypes';
-import { cachedMatches, fetchOddsPapiMatches, oddspapiEnabled, refreshOddsPapi, requestScores } from './oddspapiFeed';
+import { cachedMatches, fetchOddsPapiMatches, oddspapiEnabled, refreshOddsPapi, requestScores, setOddsTierHints } from './oddspapiFeed';
 import { applySeries, recentDotaSeries } from './opendotaScores';
 import { liquipediaOkAt, fetchLiquipediaMatches } from './liquipediaFeed';
 import { isTbd, mergeSameTimeDuplicates, normalizeTeam } from '../utils/matchUtils';
@@ -226,6 +226,8 @@ async function newFeed(game: 'cs2' | 'dota2', spendOddsPapi: boolean): Promise<T
   if (pandascoreEnabled()) psAddedN[game] = addExtra(list = [...list], pandascoreMatches(game), await aliasResolver(game), note('pandascore'));
   if (game === 'cs2' && citoEnabled()) citoAddedN = addExtra(list = [...list], citoMatches(), await aliasResolver(game), note('cito'));
   if (reports.size) { await loadScoreCheck(); checkScores(game, list, reports); }
+  // the tiers of our schedule tell OddsPapi which tournaments are worth its monthly requests (tier-1/2 only)
+  if (oddspapiEnabled()) setOddsTierHints(list);
   if (lp.length && odds.length) { const miss: OddsMiss[] = []; matched[game] = addOdds(list, odds, await aliasResolver(game), miss, game); misses[game] = miss; }
   else if (lp.length) { matched[game] = 0; misses[game] = []; }
   // Polymarket's prices next to the bookmakers' (they replace none of them)

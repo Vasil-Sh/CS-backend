@@ -26,9 +26,12 @@ import { isNight } from './nightMode';
 
 export const LIQUIPEDIA_PARSER = 'liquipedia';
 const WIKI: Record<'cs2' | 'dota2', string> = { cs2: 'counterstrike', dota2: 'dota2' };
-const REFRESH_MS = Number(process.env.LIQUIPEDIA_REFRESH_MIN || 5) * 60_000;
+// Calm by default, quicker only when it matters (a match live or starting within the hour): Liquipedia answers 429
+// when every loop together keeps the 31 s gap busy all day.
+const REFRESH_MS = Number(process.env.LIQUIPEDIA_REFRESH_MIN || 15) * 60_000;
+const BUSY_REFRESH_MS = Number(process.env.LIQUIPEDIA_BUSY_REFRESH_MIN || 5) * 60_000;
 const PARSE_GAP_MS = 31_000;
-const NIGHT_REFRESH_MS = 15 * 60_000;
+const NIGHT_REFRESH_MS = 30 * 60_000;
 const FAIL_BACKOFF_MS = 15 * 60_000;
 /** Right after a start (a deploy) the schedule restored from Postgres is served for a few minutes before the first call —
  *  frequent deploys then do not hit Liquipedia's rate limit (the failures at 13:44 on 23.11). Only when there is a saved copy. */
@@ -429,7 +432,7 @@ async function backfillScores(game: 'cs2' | 'dota2'): Promise<void> {
 }
 
 // ── Tournament pages: the full schedule of the tournaments the ticker shows ──
-const PAGES_EVERY_MS = 20 * 60_000;
+const PAGES_EVERY_MS = 30 * 60_000;
 const PAGE_MIN_AGE_MS = 60 * 60_000;
 const PAGES_PER_RUN = 2;
 interface PageCache { at: number; matches: TipsGgMatch[] }
@@ -693,8 +696,8 @@ export function parseTournamentMaps(html: string): { team1: string; team2: strin
   return out;
 }
 
-// ── Live CS2: map-by-map score from the match page (≤ 2 pages every 3 min, each waits the 31 s gap) ──
-const MAPS_EVERY_MS = 3 * 60_000;
+// ── Live CS2: map-by-map score from the match page (1 page every 5 min, in turns, waits the 31 s gap) ──
+const MAPS_EVERY_MS = 5 * 60_000;
 let lastMaps = 0, mapsTurn = 0;
 async function refreshMaps(game: 'cs2' | 'dota2'): Promise<void> {
   if (game !== 'cs2' || Date.now() - lastMaps < MAPS_EVERY_MS || isOpen(LIQUIPEDIA_PARSER) || coolUntil > Date.now()) return;
@@ -702,7 +705,7 @@ async function refreshMaps(game: 'cs2' | 'dota2'): Promise<void> {
   const live = data.filter((m) => m.status === 'live' && m.matchPage);
   if (!live.length) return;
   lastMaps = Date.now();
-  const pick = [0, 1].map((i) => live[(mapsTurn + i) % live.length]).filter((m, i, a) => a.indexOf(m) === i);
+  const pick = [0].map((i) => live[(mapsTurn + i) % live.length]).filter((m, i, a) => a.indexOf(m) === i);
   mapsTurn += pick.length;
   let got = 0;
   for (const m of pick) {
@@ -747,8 +750,8 @@ export async function fetchLiquipediaMatches(game: 'cs2' | 'dota2'): Promise<Tip
   await hydrate(game);
   const cached = readCache(game);
   // night: every 15 min, unless a match is live or about to start (then as by day)
-  const busy = cached?.data.some((m) => m.status === 'live' || (m.status === 'upcoming' && Date.parse(m.startDate) < Date.now() + 15 * 60_000));
-  const every = isNight() && !busy ? Math.max(REFRESH_MS, NIGHT_REFRESH_MS) : REFRESH_MS;
+  const busy = cached?.data.some((m) => m.status === 'live' || (m.status === 'upcoming' && Date.parse(m.startDate) < Date.now() + 60 * 60_000));
+  const every = busy ? BUSY_REFRESH_MS : isNight() ? Math.max(REFRESH_MS, NIGHT_REFRESH_MS) : REFRESH_MS;
   const fresh = cached && (Date.now() - cached.at < every || (cached.data.length > 0 && Date.now() - STARTED_AT < START_DELAY_MS));
   if (fresh || isOpen(LIQUIPEDIA_PARSER) || coolUntil > Date.now() || Date.now() - (failedAt[game] || 0) < FAIL_BACKOFF_MS) {
     void backfillScores(game).catch((e) => console.warn(`[liquipedia] ${game} backfill failed:`, (e as Error).message));

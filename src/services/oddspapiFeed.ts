@@ -322,15 +322,45 @@ async function discover(c: CacheShape): Promise<void> {
   }
 }
 
-/** Tournaments worth odds now: fixtures starting within the next 36 h, busiest first. */
-export function oddsTournaments(fixtures: RawFixture[], now = Date.now(), max = MAX_ODDS_TOURNAMENTS): number[] {
-  const n = new Map<number, number>();
+// ── Tier-1/2 only: the month's 250 requests go to tournaments that matter. The tier comes from our own
+//    schedule (Liquipedia / PandaScore), matched by team names and start time; matchFeed feeds the hints. ──
+type Tier = 'S' | 'A' | 'B' | 'C' | 'D';
+let tierHints: { a: string; b: string; t: number; tier: Tier }[] = [];
+const tnorm = (x?: string) => (x || '').toLowerCase().replace(/^team\s+|\s+(esports|gaming|team)$/g, '').replace(/[^a-z0-9]/g, '');
+export function setOddsTierHints(list: { nameTeam1: string; nameTeam2: string; startDate: string; tier?: Tier | null }[]): void {
+  const now = Date.now();
+  const keep = tierHints.filter((h) => h.t > now - 6 * H);
+  for (const m of list) if (m.tier) keep.push({ a: tnorm(m.nameTeam1), b: tnorm(m.nameTeam2), t: Date.parse(m.startDate), tier: m.tier });
+  const seen = new Set<string>();
+  tierHints = keep.filter((h) => { const k = `${h.a}|${h.b}|${h.t}`; if (seen.has(k)) return false; seen.add(k); return true; }).slice(-2000);
+}
+export function fixtureTier(f: RawFixture): Tier | null {
+  const a = tnorm(f.participant1Name), b = tnorm(f.participant2Name), t = Date.parse(f.startTime || '');
+  if (!a || !b || !Number.isFinite(t)) return null;
+  const h = tierHints.find((x) => Math.abs(x.t - t) < 6 * H && ((x.a === a && x.b === b) || (x.a === b && x.b === a)));
+  return h ? h.tier : null;
+}
+const TOP: Tier[] = ['S', 'A', 'B'];
+
+/** Tournaments worth odds now: fixtures starting within the next 36 h. Tier-1/2 (S/A/B) first, busiest first among
+ *  them; tier-3/4 (C/D) never; a tournament we can't place only when the tier-1/2 ones fill less than one call (5). */
+export function oddsTournaments(fixtures: RawFixture[], now = Date.now(), max = MAX_ODDS_TOURNAMENTS, tierOf: (f: RawFixture) => Tier | null = fixtureTier): number[] {
+  const n = new Map<number, { count: number; best: number }>();
   for (const f of fixtures) {
     const t = Date.parse(f.startTime || '');
     if (typeof f.tournamentId !== 'number' || !(t > now - 2 * H && t < now + 36 * H) || f.statusId === 2 || f.statusId === 3) continue;
-    n.set(f.tournamentId, (n.get(f.tournamentId) || 0) + 1);
+    const tier = tierOf(f), rank = tier ? 'SABCD'.indexOf(tier) : 9;
+    const cur = n.get(f.tournamentId) || { count: 0, best: 99 };
+    n.set(f.tournamentId, { count: cur.count + 1, best: Math.min(cur.best, rank) });
   }
-  return [...n].sort((a, b) => b[1] - a[1]).slice(0, max).map(([id]) => id);
+  const all = [...n];
+  const top = all.filter(([, v]) => v.best <= 2).sort((a, b) => a[1].best - b[1].best || b[1].count - a[1].count);
+  const unknown = all.filter(([, v]) => v.best === 9).sort((a, b) => b[1].count - a[1].count);
+  // nothing placed at all (hints not in yet, e.g. right after a restart): the old rule, busiest first
+  if (!all.some(([, v]) => v.best < 9)) return unknown.slice(0, max).map(([id]) => id);
+  const out = top.slice(0, max);
+  if (out.length < 5) out.push(...unknown.slice(0, 5 - out.length));
+  return out.map(([id]) => id);
 }
 
 const DAY = 24 * H;
