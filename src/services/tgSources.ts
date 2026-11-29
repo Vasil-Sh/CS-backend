@@ -492,7 +492,12 @@ async function handlePost(ctx: Ctx, post: PagePost, backfill: boolean): Promise<
     if (legs.length >= 2) parsed = { kind: 'bet', match: { id: `tg:express:${handle}:${post.id}`, game: tip.game === 'dota2' ? 'dota2' : 'cs2', team1: 'Експрес', team2: `${legs.length} ${legs.length < 5 ? 'події' : 'подій'}`, start: post.at }, market: 'Express', pick: '', odds: tip.odds ?? null };
     else legs = null;
   }
-  if (!gameOk(ch.game, parsed)) parsed = { kind: 'other' };
+  // the channel's game is its usual one, not a filter: a post that read as the other game is first read again against the channel's
+  // own game's matches (Spirit, Liquid… play both); only when nothing there fits is the other game's tip kept, as that game's
+  if (!gameOk(ch.game, parsed) && !legs) {
+    const own = parseTgPost(full, post.at, list.filter((m) => m.game === ch.game), ch.rules || {});
+    if (own.kind === 'bet') parsed = own;
+  }
   // two readers read a slip with money on it differently: the admin decides
   if (tip?.doubt && (parsed.kind === 'bet' || tip.isTip)) parsed = { kind: 'unknown', reason: 'Моделі прочитали квиток по-різному', match: 'match' in parsed ? parsed.match : undefined, odds: 'odds' in parsed ? parsed.odds : undefined };
   // our odds for the pick when the match is in the feed: a tip far above them (≥ 15 %) is marked; 2.5 times off is a misread — the admin looks
