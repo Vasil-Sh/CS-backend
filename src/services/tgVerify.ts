@@ -179,7 +179,7 @@ async function betResult(game: string, day: string, b: { matchId: string | null;
   if (!f || !(f.h.score1 || f.h.score2)) return null;
   if (/^Map \d/.test(b.market)) await loadMapsOnce(game, f.h.match_id, f.h.date, f.flip ? f.h.team2 : f.h.team1, f.flip ? f.h.team1 : f.h.team2);
   const s1 = f.flip ? f.h.score2! : f.h.score1!, s2 = f.flip ? f.h.score1! : f.h.score2!;
-  const mm = /^Map (\d) Winner$/.exec(b.market);
+  const mm = /^Map (\d) Winner( \(no OT\))?$/.exec(b.market);
   const mt = /^Map (\d) Total (Over|Under) ([\d.]+)$/.exec(b.market), mh = /^Map (\d) Handicap ([+-][\d.]+)$/.exec(b.market);
   let res: Res | null;
   if (mt || mh) {
@@ -187,6 +187,11 @@ async function betResult(game: string, day: string, b: { matchId: string | null;
     if (!sc) res = null;
     else if (mt) { const t = sc[0] + sc[1], line = Number(mt[3]); res = t === line ? null : (mt[2] === 'Over' ? t > line : t < line) ? 'Win' : 'Loss'; }
     else { const mine = b.pick && sameName(b.pick, b.team2) ? sc[1] - sc[0] : sc[0] - sc[1], v = mine + Number(mh![2]); res = v === 0 ? null : v > 0 ? 'Win' : 'Loss'; }
+  } else if (mm?.[2] && game !== 'dota2') {
+    // «без ОТ»: the map's round score decides — past 13 rounds the map went to overtime and the bet lost, whoever won it
+    const sc = await mapScore(game, f.h.date, b.team1, b.team2, Number(mm[1]));
+    const w = sc && sc[0] !== sc[1] ? (sc[0] > sc[1] ? 1 : 2) : null;
+    res = !sc || w == null || !b.pick ? null : Math.max(sc[0], sc[1]) > 13 ? 'Loss' : (w === 1 ? sameName(b.pick, b.team1) : sameName(b.pick, b.team2)) ? 'Win' : 'Loss';
   } else if (mm) {
     const w = await mapWinner(game, f.h.date, b.team1, b.team2, Number(mm[1]), { s1, s2 });
     res = w == null || !b.pick ? null : (w === 1 ? sameName(b.pick, b.team1) : sameName(b.pick, b.team2)) ? 'Win' : 'Loss';

@@ -15,7 +15,7 @@ export function marketToAi(market: string | null, pick: string | null, odds: num
   let r: AiTip = { isTip: true, market: 'other', pick: pick || null, odds: odds ?? null };
   let x: RegExpExecArray | null;
   if (m === 'Match Winner') r = { ...r, market: 'match_winner' };
-  else if ((x = /^Map (\d) Winner$/.exec(m))) r = { ...r, market: 'map_winner', map: Number(x[1]) };
+  else if ((x = /^Map (\d) Winner( \(no OT\))?$/.exec(m))) r = { ...r, market: 'map_winner', map: Number(x[1]), ...(x[2] ? { noOt: true } : {}) };
   else if ((x = /^Total Maps (Over|Under) ([\d.]+)$/.exec(m))) r = { ...r, market: 'total_maps', line: Number(x[2]), over: x[1] === 'Over', pick: null };
   else if ((x = /^Handicap ([+-][\d.]+)$/.exec(m))) r = { ...r, market: 'handicap', line: Number(x[1]) };
   else if ((x = /^Map (\d) Total (Over|Under) ([\d.]+)$/.exec(m))) r = { ...r, market: 'map_total', map: Number(x[1]), line: Number(x[3]), over: x[2] === 'Over', pick: null };

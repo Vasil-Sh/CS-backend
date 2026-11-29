@@ -7,7 +7,7 @@
  */
 import { normalizeTeam } from '../utils/matchUtils';
 import { slipFromOcr } from './tgOcr';
-import { parseTgPost, type TgCandidate, type TgParsed } from './tgPostParser';
+import { NO_OT, parseTgPost, type TgCandidate, type TgParsed } from './tgPostParser';
 
 const ODD = String.raw`(\d{1,2}[.,]\d{2})`;
 const near = (a: string, b: string) => { const x = normalizeTeam(a), y = normalizeTeam(b); return !!x && !!y && (x === y || (Math.min(x.length, y.length) >= 3 && (x.includes(y) || y.includes(x)))); };
@@ -59,7 +59,7 @@ export function slipBet(ocr: string, postedAt: string, cands: TgCandidate[]): Ex
   const s = side(b.rest.replace(/^(?:п|w|p)\s?([12])$/iu, (_x, d: string) => (d === '1' ? match.team1 : match.team2)));
   if (!s) return null;
   const pick = s === 1 ? match.team1 : match.team2;
-  if (b.kind === 'win') return { kind: 'bet', match, market: b.map ? `Map ${b.map} Winner` : 'Match Winner', pick, odds };
+  if (b.kind === 'win') return { kind: 'bet', match, market: b.map ? `Map ${b.map} Winner${NO_OT.test(ocr) ? ' (no OT)' : ''}` : 'Match Winner', pick, odds };
   if (b.line == null) return null;
   // on a map — rounds («Карта 3. Фора, Chinggis Warriors 4.5»: printed without «+»)
   if (b.map) return { kind: 'bet', match, market: `Map ${b.map} Handicap ${b.line < 0 ? '-' : '+'}${Math.abs(b.line)}`, pick, odds };

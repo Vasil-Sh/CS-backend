@@ -5,6 +5,9 @@
  */
 import { normalizeTeam } from '../utils/matchUtils';
 
+/** «Победитель (без ОТ)», «без овертайма», «основное время», «regular time»: the map's winner in regulation only — an overtime loses it. */
+export const NO_OT = /без\s*(?:от|ot|овертайм\w*)(?![а-яa-z])|основн\w*\s+врем|основн\w*\s+час|regular\s+time|regulation|\(no\s*ot\)|3[\s-]?way/i;
+
 export interface TgCandidate { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; aliases1?: string[]; aliases2?: string[] }
 export interface TgRules { oddsOnly?: 'p1' | 'p2' }
 export type TgParsed =
@@ -169,7 +172,7 @@ export function parseTgPost(text: string, postedAt: string, cands: TgCandidate[]
     const after = (ps: number[]) => Math.min(...ps.map((x) => (x >= k ? x - k : 1e6 + k - x)));
     const side = p1.length || p2.length ? (after(p1) <= after(p2) ? 1 : 2) : 0;
     if (!n || !side) return { kind: 'unknown', reason: !n ? 'Не вказано, яка карта' : 'Не вказано, на кого ставка', match, odds };
-    return { kind: 'bet', match, market: `Map ${n} Winner`, pick: side === 1 ? match.team1 : match.team2, odds };
+    return { kind: 'bet', match, market: `Map ${n} Winner${NO_OT.test(t) ? ' (no OT)' : ''}`, pick: side === 1 ? match.team1 : match.team2, odds };
   }
   if (!match) return { kind: 'unknown', reason: half ? 'Матч не знайдено — немає суперника' : 'Матч не знайдено', match: half, odds };
 

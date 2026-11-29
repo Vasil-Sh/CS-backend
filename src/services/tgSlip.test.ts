@@ -12,6 +12,10 @@ describe('a bookmaker slip read by OCR', () => {
     expect(slipBet(slip(['Ninjas in Pyjamas 13 1', 'Team Liquid 7 0', 'Карта 2. Победитель, Ninjas in Pyjamas 1.52']), at, cands))
       .toMatchObject({ kind: 'bet', market: 'Map 2 Winner', pick: 'Ninjas in Pyjamas', odds: 1.52 });
   });
+  it('map winner without overtime («без ОТ») keeps the condition', () => {
+    expect(slipBet(slip(['Ninjas in Pyjamas', 'Team Liquid', 'Карта 2. Победитель (без ОТ), Ninjas in Pyjamas 1.52']), at, cands))
+      .toMatchObject({ kind: 'bet', market: 'Map 2 Winner (no OT)', pick: 'Ninjas in Pyjamas', odds: 1.52 });
+  });
   it('match winner, odds from payout ÷ stake', () => {
     expect(slipBet(slip(['Natus Vincere', 'Team Spirit', 'Победитель матча: Team Spirit']), at, cands))
       .toMatchObject({ market: 'Match Winner', pick: 'Team Spirit', odds: 1.52 });

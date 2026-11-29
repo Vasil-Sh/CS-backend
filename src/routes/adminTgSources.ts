@@ -106,7 +106,7 @@ tg.get('/admin/tg-sources', requireAuth, requireAdmin, async (c) => {
         WHERE posted_at > now() - interval '8 days' GROUP BY 1, 2, 3, 4`),
     // skill: CLV (the tip's odds against the closing odds of the match), and payoff by kind of bet
     pool.query<{ handle: string; grp: string; n: string; priced: string; profit: string | null; clv_n: string; clv: string | null }>(
-      `SELECT handle, CASE WHEN market = 'Match Winner' THEN 'match' WHEN market ~ '^Map \\d Winner$' THEN 'map' WHEN market ~ 'Handicap' THEN 'hcp' WHEN market ~ 'Total' THEN 'total' ELSE 'other' END AS grp,
+      `SELECT handle, CASE WHEN market = 'Match Winner' THEN 'match' WHEN market ~ '^Map \\d Winner' THEN 'map' WHEN market ~ 'Handicap' THEN 'hcp' WHEN market ~ 'Total' THEN 'total' ELSE 'other' END AS grp,
               count(*) FILTER (WHERE COALESCE(our_result, result) IN ('Win', 'Loss')) AS n,
               count(*) FILTER (WHERE odds IS NOT NULL AND COALESCE(our_result, result) IN ('Win', 'Loss')) AS priced,
               sum(CASE WHEN odds IS NOT NULL THEN CASE COALESCE(our_result, result) WHEN 'Win' THEN (odds - 1) * 100 WHEN 'Loss' THEN -100 END END) AS profit,
