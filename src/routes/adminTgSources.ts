@@ -252,13 +252,19 @@ tg.get('/admin/tg-sources/:handle/slips', requireAuth, requireAdmin, async (c) =
   const { rows } = await pool.query<{ postId: number; postedAt: string; kind: string; reason: string | null; result: string | null; slip: string | null; stake: string; currency: string | null; payout: string | null; odds: string | null; team1: string | null; team2: string | null; pick: string | null; market: string | null; readBy: string | null }>(
     `SELECT post_id AS "postId", posted_at AS "postedAt", kind, reason, result, slip, stake, currency, payout, odds, team1, team2, pick, market, read_by AS "readBy"
        FROM tg_posts WHERE handle = $1 AND stake IS NOT NULL ORDER BY posted_at DESC LIMIT 200`, [c.req.param('handle')]);
-  return c.json({ slips: rows.map((r) => {
+  // the tips the channel gave without a sum: listed too («без суми»), counted in the winrate, not in the money
+  const plain = (await pool.query<{ postId: number; postedAt: string; result: string | null; odds: string | null; team1: string | null; team2: string | null; pick: string | null; market: string | null }>(
+    `SELECT post_id AS "postId", posted_at AS "postedAt", COALESCE(result, our_result) AS result, odds, team1, team2, pick, market
+       FROM tg_posts WHERE handle = $1 AND kind = 'bet' AND stake IS NULL AND part_of IS NULL ORDER BY posted_at DESC LIMIT 200`, [c.req.param('handle')])).rows
+    .map((r) => ({ ...r, kind: 'bet', reason: null, slip: null, stake: null, currency: null, payout: null, odds: r.odds != null ? Number(r.odds) : null, readBy: null, counted: false, profit: null, why: null, noStake: true }));
+  const withSum = rows.map((r) => {
     const stake = Number(r.stake), payout = r.payout != null ? Number(r.payout) : null, odds = r.odds != null ? Number(r.odds) : null;
     const counted = r.kind === 'bet' && !!r.currency;
     const profit = !counted ? null : r.result === 'Win' ? Math.round(((payout ?? stake * (odds ?? 1)) - stake) * 100) / 100 : r.result === 'Loss' ? -stake : r.result === 'Void' ? 0 : null;
     const why = counted ? null : !r.currency ? 'не прочитано валюту' : r.reason === 'Результат' ? 'квиток з результатом — гроші на першому пості' : r.reason === 'Повтор' ? 'повтор — рахуємо раз' : r.reason === 'Повернення' ? 'ставку повернули — без прибутку' : r.kind === 'unknown' ? 'пост не розпізнано' : 'пост не прогноз';
     return { ...r, stake, payout, odds, counted, profit, why };
-  }) });
+  });
+  return c.json({ slips: [...withSum, ...plain].sort((a, b) => Date.parse(String(b.postedAt)) - Date.parse(String(a.postedAt))) });
 });
 
 /** GET /api/admin/tg-sources/:handle/posts — the channel's newest posts with what we made of them. */
