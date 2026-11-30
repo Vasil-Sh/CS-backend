@@ -51,3 +51,19 @@ describe('isTbd', () => {
     expect(out).toHaveLength(2);
   });
 });
+
+describe('a schedule that drifted', () => {
+  it('«100 Thieves — PARIVISION» planned and «100 Thieves — PVISION» played 2 h later are one match; the finished score stays', async () => {
+    const { mergeSameTimeDuplicates, shortForm } = await import('./matchUtils');
+    expect(shortForm('pvision', 'parivision')).toBe(true);
+    expect(shortForm('navi', 'natusvincere')).toBe(false); // too short to guess
+    expect(shortForm('liquid', 'legacy')).toBe(false);
+    const list: any[] = [
+      { id: 'lp-cs2-x-page', nameTeam1: '100 Thieves', nameTeam2: 'PARIVISION', startDate: '2026-11-30T11:00:00Z', status: 'live', score1: null, score2: null, fromPage: true },
+      { id: 'lp-cs2-x', nameTeam1: '100 Thieves', nameTeam2: 'PVISION', startDate: '2026-11-30T13:10:00Z', status: 'finished', score1: 2, score2: 0 },
+    ];
+    const out = mergeSameTimeDuplicates(list);
+    expect(out).toHaveLength(1);
+    expect([out[0].status, out[0].score1, out[0].score2]).toEqual(['finished', 2, 0]);
+  });
+});

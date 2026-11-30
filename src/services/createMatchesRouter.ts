@@ -493,6 +493,7 @@ export function createMatchesRouter(cfg: MatchRouterConfig): Hono {
       // Format-dependent max durations:
       //   CS2:   Bo1=1h, Bo3=2.5h, Bo5=4.5h
       //   Dota2: Bo1=1h, Bo3=3.5h, Bo5=5.5h
+      const UNDECIDED_LIVE_H = 8;
       const getMaxHours = (type: string): number => {
         if (/bo5/i.test(type)) return game === 'dota2' ? 5.5 : 4.5;
         if (/bo3/i.test(type)) return game === 'dota2' ? 3.5 : 2.5;
@@ -542,10 +543,12 @@ export function createMatchesRouter(cfg: MatchRouterConfig): Hono {
               continue;
             }
 
-            // Format-dependent hard timeout (with or without scores)
-            if (hasStartDate && hoursSinceStart > maxHours) {
+            // Format-dependent hard timeout. A series still undecided (1:1 in a BO3, no score yet) runs on a delayed schedule —
+            // a Major's matches start hours late — so it stays live up to 8 h; the source's own close or the result lookup ends it.
+            const limit = scoreDecided ? maxHours : Math.max(maxHours, UNDECIDED_LIVE_H);
+            if (hasStartDate && hoursSinceStart > limit) {
               m.status = 'finished';
-            } else if (!hasStartDate && hoursSinceStart > maxHours * 1.5) {
+            } else if (!hasStartDate && hoursSinceStart > limit * 1.5) {
               m.status = 'finished'; // no startDate = less precise, give 50% more time
             }
             // (No «no score 30 min after start → finished» any more: Liquipedia gives the series score only
@@ -554,14 +557,14 @@ export function createMatchesRouter(cfg: MatchRouterConfig): Hono {
         } else if (m.status === 'finished' && m.date >= todayStr) {
           // Reverse safety net: a "finished" match on today that started recently
           // is almost certainly still live (source dropped it between maps).
-          if (!isNaN(startTs) && hoursSinceStart > 0 && hoursSinceStart < maxHours) {
+          if (!isNaN(startTs) && hoursSinceStart > 0 && hoursSinceStart < Math.max(maxHours, UNDECIDED_LIVE_H)) {
             const s1 = m.score1 ?? 0;
             const s2 = m.score2 ?? 0;
             const maxScore = Math.max(s1, s2);
             const isBo5 = /bo5/i.test(matchType);
             const isBo3Plus = /bo[3-9]/i.test(matchType);
             // BO5: max < 3 means not finished; BO3: max < 2; BO1: score=0 suspicious
-            if (isBo5 ? maxScore < 3 : isBo3Plus ? maxScore < 2 : maxScore === 0) {
+            if (isBo5 ? maxScore < 3 : isBo3Plus ? maxScore < 2 : /bo1/i.test(matchType) ? maxScore === 0 : s1 === s2) {
               m.status = 'live';
             }
           }

@@ -60,6 +60,14 @@ const SINGLE = ['oddsFixtureId', 'tournament', 'stage', 'tier', 'tournamentLogo'
  * (both teams within 6 h too). The better source stays (Liquipedia ticker → tournament page → PandaScore → Cito → OddsPapi)
  * and takes what only the other copy had — odds above all. Manual matches are never touched.
  */
+/** «pvision» is a short form of «parivision»: the same first and last letter, every letter of the short one in order, at least 5 letters. */
+export function shortForm(x: string, y: string): boolean {
+  const [s, l] = x.length <= y.length ? [x, y] : [y, x];
+  if (s === l || s.length < 5 || s[0] !== l[0] || s[s.length - 1] !== l[l.length - 1]) return false;
+  let i = 0;
+  for (const ch of l) if (ch === s[i]) i++;
+  return i === s.length;
+}
 export function mergeSameTimeDuplicates<T extends FeedMatch>(list: T[]): T[] {
   const feed = list.filter((m) => sourceRank(m) >= 0 && m.startDate && !isNaN(Date.parse(m.startDate)));
   if (feed.length < 2) return list;
@@ -77,7 +85,10 @@ export function mergeSameTimeDuplicates<T extends FeedMatch>(list: T[]): T[] {
       const b1 = key(b.nameTeam1), b2 = key(b.nameTeam2);
       const both = !!(a1 && a2) && ((a1 === b1 && a2 === b2) || (a1 === b2 && a2 === b1));
       const one = dt <= 20 * 60_000 && !!(a1 && a2 && b1 && b2) && (a1 === b1 || a2 === b2 || a1 === b2 || a2 === b1);
-      if (!both && !one) continue;
+      // a schedule that drifted (a page's planned time, the ticker's real one): one team the same and the other a short form of it
+      // («PVISION» / «PARIVISION»), within 6 h
+      const short = !!(a1 && a2 && b1 && b2) && ((a1 === b1 && shortForm(a2, b2)) || (a2 === b2 && shortForm(a1, b1)) || (a1 === b2 && shortForm(a2, b1)) || (a2 === b1 && shortForm(a1, b2)));
+      if (!both && !one && !short) continue;
       const [keep, lose] = sourceRank(b) < sourceRank(a) ? [b, a] : [a, b];
       const swapped = key(keep.nameTeam1) === key(lose.nameTeam2) || key(keep.nameTeam2) === key(lose.nameTeam1);
       const k = keep as any, l = lose as any;
