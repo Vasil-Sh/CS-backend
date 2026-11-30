@@ -4,6 +4,7 @@
 import { pool } from '../db/client';
 import type { TipsGgMatch } from './matchTypes';
 import { aliasResolver } from './matchFeed';
+import { lookupDota2LocalLogoRank, lookupLocalLogoRank } from './logoStore';
 
 export type Game = 'cs2' | 'dota2';
 export type Source = 'market' | 'elo' | 'rank' | 'pm' | 'tg';
@@ -154,6 +155,8 @@ async function currentWeights() {
   return weights;
 }
 
+const rankOf = (game: Game, name: string): number | null => { try { return (game === 'dota2' ? lookupDota2LocalLogoRank : lookupLocalLogoRank)(name) ?? null; } catch { return null; } };
+
 /** The feed's upcoming matches (≤ 48 h ahead): each one's chance and verdict saved — the last before the start, the first kept. Every 10 min. */
 export async function snapshotPredictions(game: Game, list: TipsGgMatch[]): Promise<number> {
   if (Date.now() - lastSnap[game] < 10 * 60_000) return 0;
@@ -166,7 +169,8 @@ export async function snapshotPredictions(game: Game, list: TipsGgMatch[]): Prom
     const a = key(game, m.nameTeam1), b = key(game, m.nameTeam2);
     const ra = book.rating.get(a), rb = book.rating.get(b);
     const r = pick({
-      elo: ra != null && rb != null ? eloChance(ra, rb) : null, eloGames: [book.games.get(a) || 0, book.games.get(b) || 0], rank1: m.positionTeam1, rank2: m.positionTeam2,
+      elo: ra != null && rb != null ? eloChance(ra, rb) : null, eloGames: [book.games.get(a) || 0, book.games.get(b) || 0], // the world ranking: the feed's, else the local ranking store (HLTV for CS, our own for Dota) — as the app shows it
+      rank1: m.positionTeam1 ?? rankOf(game, m.nameTeam1), rank2: m.positionTeam2 ?? rankOf(game, m.nameTeam2),
       coeff1: m.coeff1, coeff2: m.coeff2, open1: m.openCoeff1, open2: m.openCoeff2,
       pm1: m.pmCoeff1, pm2: m.pmCoeff2, az1: m.azCoeff1, az2: m.azCoeff2, tg1: m.tgCoeff1, tg2: m.tgCoeff2, tgChannels: m.tgChannels, type: m.type, tier: m.tier,
     }, w);
