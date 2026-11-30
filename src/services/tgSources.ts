@@ -78,6 +78,20 @@ export async function tgCandidates(since?: string): Promise<TgCandidate[]> {
     const game = m.game === 'dota2' ? 'dota2' : 'cs2';
     out.set(m.id, { id: m.id, game, team1: m.team1, team2: m.team2, start: `${m.date}T12:00:00Z`, aliases1: aliases(game, m.team1), aliases2: aliases(game, m.team2) });
   }
+  // matches our feed does not have, but another channel already named in full (a tier-3 cup): a slip that writes one team
+  // and shows the other by its logo finds its opponent there — at the time of the earliest post about it
+  const known = new Set([...out.values()].map((m) => `${m.game}|${[teamKey(m.team1), teamKey(m.team2)].sort().join('|')}`));
+  const tg = await pool.query<{ id: string; game: string; team1: string; team2: string; at: string }>(
+    `SELECT match_id AS id, game, team1, team2, min(posted_at)::text AS at FROM tg_posts
+      WHERE kind = 'bet' AND match_id LIKE 'tg:%' AND match_id NOT LIKE 'tg:express%' AND team1 IS NOT NULL AND team2 IS NOT NULL AND team1 <> '' AND team2 <> ''
+        AND posted_at > LEAST(now() - interval '2 days', COALESCE($1::timestamptz - interval '1 day', now() - interval '2 days'))
+      GROUP BY match_id, game, team1, team2`, [since ?? null]).catch(() => ({ rows: [] as { id: string; game: string; team1: string; team2: string; at: string }[] }));
+  for (const m of tg.rows) {
+    const game = m.game === 'dota2' ? 'dota2' : 'cs2', k = `${game}|${[teamKey(m.team1), teamKey(m.team2)].sort().join('|')}`;
+    if (known.has(k) || out.has(m.id)) continue;
+    known.add(k);
+    out.set(m.id, { id: m.id, game, team1: m.team1, team2: m.team2, start: new Date(m.at).toISOString(), aliases1: aliases(game, m.team1), aliases2: aliases(game, m.team2) });
+  }
   return [...out.values()];
 }
 
