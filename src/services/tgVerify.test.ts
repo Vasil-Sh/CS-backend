@@ -34,3 +34,15 @@ describe('a live score that already decides the market', () => {
     expect(decidedByLive('Match Winner', 1, 1)).toBeNull();
   });
 });
+
+describe('a map already played in a live series', () => {
+  it('map 2 to Astralis 13:9 at 1:1 settles «Карта 2 · Astralis» as won; map 3 still on decides nothing', async () => {
+    const { mapDoneLive } = await import('./tgVerify');
+    const maps = [{ score1: 7, score2: 13 }, { score1: 13, score2: 9 }, { score1: 4, score2: 3 }];
+    expect(mapDoneLive(maps, 2, 2, false, false, 1)).toBe('Win');
+    expect(mapDoneLive(maps, 1, 2, false, false, 1)).toBe('Loss');
+    expect(mapDoneLive(maps, 3, 2, false, false, 1)).toBeNull();
+    expect(mapDoneLive([{ score1: 16, score2: 14 }], 1, 1, false, true, 1)).toBe('Loss'); // без ОТ
+    expect(mapDoneLive(maps, 2, 2, true, false, 1)).toBe('Loss'); // the feed lists the teams the other way round
+  });
+});

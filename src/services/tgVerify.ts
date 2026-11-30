@@ -189,13 +189,25 @@ export function decidedByLive(market: string, s1: number | null | undefined, s2:
   if (atLeast <= Number(t[2])) return null;
   return t[1].toLowerCase() === 'over' ? 'Win' : 'Loss';
 }
+/** Map n of a live series, once the series score counts it as played: the tip's pick won or lost it (null while unknown).
+ *  «без ОТ»: past 13 rounds the map went to overtime — lost, whoever won. */
+export function mapDoneLive(maps: { score1: number | null; score2: number | null }[] | undefined, n: number, played: number, flip: boolean, noOT: boolean, pick: 1 | 2 | null): Res | null {
+  const mp = maps?.[n - 1];
+  if (!pick || played < n || !mp || mp.score1 == null || mp.score2 == null || mp.score1 === mp.score2) return null;
+  const a = flip ? mp.score2 : mp.score1, c = flip ? mp.score1 : mp.score2;
+  if (noOT && Math.max(a, c) > 13) return 'Loss';
+  return (a > c ? 1 : 2) === pick ? 'Win' : 'Loss';
+}
 /** The tip's own match is live and its score already decides the market (in the tip's team order). */
-function liveDecided(b: { matchId: string | null; team1: string; team2: string; market: string }): { res: Res; score: string; matchId: string } | null {
+function liveDecided(b: { matchId: string | null; team1: string; team2: string; market: string; pick?: string | null }): { res: Res; score: string; matchId: string } | null {
   const m = b.matchId ? feedMatches().find((x) => x.id === b.matchId) : undefined;
   if (!m || m.status !== 'live' || m.score1 == null || m.score2 == null) return null;
   const o = pairOf(b.team1, b.team2, m.team1, m.team2);
   const s1 = o === -1 ? m.score2 : m.score1, s2 = o === -1 ? m.score1 : m.score2;
-  const res = decidedByLive(b.market, s1, s2);
+  let res = decidedByLive(b.market, s1, s2);
+  // a map already played (the series score counts it): its winner from the live round scores — CS2 only
+  const mw = /^Map (\d) Winner( \(no OT\))?$/.exec(b.market);
+  if (!res && mw && m.game === 'cs2' && b.pick) res = mapDoneLive(m.maps, Number(mw[1]), (s1 ?? 0) + (s2 ?? 0), o === -1, !!mw[2], sameName(b.pick, b.team1) ? 1 : sameName(b.pick, b.team2) ? 2 : null);
   return res ? { res, score: `${s1}:${s2}`, matchId: m.id } : null;
 }
 
@@ -263,10 +275,10 @@ export async function verifyTips(): Promise<number> {
   // a result we set while the tip's own match is still live or ahead came from another meeting of the pair: undone, checked again at the end
   const open = feedMatches().filter((m) => m.status !== 'finished').map((m) => m.id);
   if (open.length) {
-    const early = await pool.query<{ handle: string; post_id: number; match_id: string; market: string; team1: string; team2: string; our_result: string }>(
-      `SELECT handle, post_id, match_id, market, team1, team2, our_result FROM tg_posts WHERE kind = 'bet' AND our_result IS NOT NULL AND match_id = ANY($1::text[]) AND posted_at > now() - interval '3 days'`, [open]);
+    const early = await pool.query<{ handle: string; post_id: number; match_id: string; market: string; team1: string; team2: string; pick: string | null; our_result: string }>(
+      `SELECT handle, post_id, match_id, market, team1, team2, pick, our_result FROM tg_posts WHERE kind = 'bet' AND our_result IS NOT NULL AND match_id = ANY($1::text[]) AND posted_at > now() - interval '3 days'`, [open]);
     for (const r of early.rows) {
-      if (liveDecided({ matchId: r.match_id, team1: r.team1, team2: r.team2, market: r.market })?.res === r.our_result) continue; // decided by its own live score: kept
+      if (liveDecided({ matchId: r.match_id, team1: r.team1, team2: r.team2, market: r.market, pick: r.pick })?.res === r.our_result) continue; // decided by its own live score: kept
       await pool.query(`UPDATE tg_posts SET our_result = NULL, score = NULL, mismatch = false, result = CASE WHEN settled_by = 'ours' THEN NULL ELSE result END,
           settled_by = CASE WHEN settled_by = 'ours' THEN NULL ELSE settled_by END WHERE handle = $1 AND post_id = $2`, [r.handle, r.post_id]);
     }
