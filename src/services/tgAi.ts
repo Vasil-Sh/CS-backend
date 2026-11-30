@@ -61,6 +61,8 @@ export interface AiTip {
   status?: 'won' | 'lost' | 'pending' | 'void' | 'cashout' | null; stake?: number | null; currency?: string | null; payout?: number | null;
   /** An express: its legs (each a single bet), odds = the total odds. */
   legs?: AiTip[] | null;
+  /** Other separate bets on the same screenshot (two bet cards, a bet history with several rows): each a bet of its own. */
+  more?: AiTip[] | null;
   /** The bookmaker of the slip (BC.GAME, 1win…) — what the channel usually posts. */
   bookmaker?: string | null;
   /** A results summary the channel posted («вчора 5/6 ✅»): its claim, checked against ours. */
@@ -70,7 +72,10 @@ export interface AiTip {
 const PROMPT = `You read posts of a Telegram channel about esports betting (CS2, Dota 2). A post has a caption and maybe a screenshot of a bet slip or of an app.
 Decide if the post itself shows or gives a betting tip / a placed bet (a "tip"). A screenshot of ONE bet slip / ticket / coupon (team names, a market, odds, often a stake) IS a tip, even when the caption is a joke, a short comment or empty — also when the slip already shows the result (won/lost) and when the same slip was posted before (a repost or the result of an earlier tip is still isTip=true).
 NOT tips: news, app updates, chat, a scoreboard or a live score without a bet, an announcement of upcoming matches without a pick,
-and screenshots of an app UI: a dashboard, a table or list of matches or of records (columns like Тип / Сума / Коеф / Профіт / Матч), a form («Новий запис», «Додати запис»), settings — even when odds or a team name appear in it. A slip is ONE bet shown as a ticket/card/coupon, not a row of a table.
+and screenshots of an app UI: a dashboard, a tracker of own records (columns like Тип / Сума / Коеф / Профіт), a list of upcoming matches, a form («Новий запис», «Додати запис»), settings — even when odds or a team name appear in it.
+A bookmaker's or a betting site's bet history IS a tip: rows or cards of placed bets, each with a match date, the bet («Liquid - Фора по картам +1.5 (BO3)», «FlyQuest - Победа на карте #2», «Natus Vincere - Фора по раундам -2.5 на карте #3»), a sum and odds, maybe a status (Ожидается).
+ONE screenshot can show SEVERAL separate bets (two bet cards, several history rows): read the first into the main fields and every other one into "more" (same fields each: team1, team2, market, map, pick, line, over, odds, status, stake, payout, currency). An express (one bet over several matches, «EXPRESS», one total sum) is ONE bet with "legs", not "more".
+Often only the picked team's name is written and the opponent is shown by its logo only: set team1 to the written team, team2 to the opponent when you recognise the logo with certainty, else null.
 For a tip, read: game, the two teams exactly as written, the market, the side picked, the line and the decimal odds.
 "pick" is the team name only (no numbers, no brackets). For a handicap give the signed line of the picked team (+1.5 or -1.5).
 From the slip also read: status — read the words on the slip and its button/badge first: won (Виграш, Виграно, Выигрыш, Выиграна, Won, «Профіт +…» shown as gained, a green ticket whose button says the bet won), lost (Програш, Проигрыш, Lost, red), pending (Очікується, Ожидается, Открыта, Pending, "possible win" only), cashout (sold / Продано / cash out), void (returned / refund); null when there is no slip;
@@ -85,7 +90,8 @@ const FIELDS = `Answer with ONE JSON object: {"isTip": boolean, "game": "cs2"|"d
 "market": "match_winner"|"map_winner"|"total_maps"|"handicap"|"map_total"|"map_handicap"|"express"|"other"|null, "map": number|null, "pick": string|null,
 "line": number|null, "over": boolean|null, "noOt": boolean|null, "odds": number|null, "status": "won"|"lost"|"pending"|"void"|"cashout"|null, "stake": number|null, "currency": string|null,
 "payout": number|null, "bookmaker": string|null, "report": {"won": number|null, "total": number|null, "period": string|null}|null,
-"legs": [{"team1","team2","market","map","pick","line","over","odds"}]|null}. No other text.`;
+"legs": [{"team1","team2","market","map","pick","line","over","odds"}]|null,
+"more": [{"team1","team2","market","map","pick","line","over","noOt","odds","status","stake","currency","payout"}]|null}. No other text.`;
 
 const SCHEMA = {
   type: 'OBJECT',
@@ -103,6 +109,14 @@ const SCHEMA = {
       team1: { type: 'STRING', nullable: true }, team2: { type: 'STRING', nullable: true },
       market: { type: 'STRING', nullable: true, enum: ['match_winner', 'map_winner', 'total_maps', 'handicap', 'other'] },
       map: { type: 'INTEGER', nullable: true }, pick: { type: 'STRING', nullable: true }, line: { type: 'NUMBER', nullable: true }, over: { type: 'BOOLEAN', nullable: true }, odds: { type: 'NUMBER', nullable: true },
+    } } },
+    more: { type: 'ARRAY', nullable: true, items: { type: 'OBJECT', properties: {
+      team1: { type: 'STRING', nullable: true }, team2: { type: 'STRING', nullable: true },
+      market: { type: 'STRING', nullable: true, enum: ['match_winner', 'map_winner', 'total_maps', 'handicap', 'map_total', 'map_handicap', 'other'] },
+      map: { type: 'INTEGER', nullable: true }, pick: { type: 'STRING', nullable: true }, line: { type: 'NUMBER', nullable: true }, over: { type: 'BOOLEAN', nullable: true },
+      noOt: { type: 'BOOLEAN', nullable: true }, odds: { type: 'NUMBER', nullable: true },
+      status: { type: 'STRING', nullable: true, enum: ['won', 'lost', 'pending', 'void', 'cashout'] },
+      stake: { type: 'NUMBER', nullable: true }, currency: { type: 'STRING', nullable: true }, payout: { type: 'NUMBER', nullable: true },
     } } },
   },
   required: ['isTip'],

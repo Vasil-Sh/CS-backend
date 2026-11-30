@@ -201,9 +201,18 @@ export function doubtOf(saved: Extract<TgParsed, { kind: 'bet' }>, cap: TgParsed
   return out.length ? `Записано ${show(saved)}, а ${out.join('; ')}` : null;
 }
 
+/** Map totals / handicaps in rounds: the match from the parser, the market from the reader's answer. */
+function roundsMarket(parsed: TgParsed, tip: AiTip): TgParsed {
+  if (!((tip.market === 'map_total' || tip.market === 'map_handicap') && parsed.kind === 'bet' && tip.line != null)) return parsed;
+  const n = tip.map || 1;
+  return tip.market === 'map_total'
+    ? { ...parsed, market: `Map ${n} Total ${tip.over === false ? 'Under' : 'Over'} ${Math.abs(tip.line)}`, pick: '' }
+    : { ...parsed, market: `Map ${n} Handicap ${tip.line > 0 ? '+' : '-'}${Math.abs(tip.line)}` };
+}
+
 /** The second, third … bet of one post: an album of slips (each OCR reads in full) or several bet lines in the caption («1 карта NAVI 1.8, 2 карта Spirit 2.1»).
  *  Each is a row of its own (post id × 1000 + n, part_of = the post), counted and settled like any tip; rebuilt when the post is read again. */
-async function saveExtras(ctx: Ctx, post: PagePost, main: Extract<TgParsed, { kind: 'bet' }>, ocrBy?: Map<string, string>): Promise<void> {
+async function saveExtras(ctx: Ctx, post: PagePost, main: Extract<TgParsed, { kind: 'bet' }>, ocrBy?: Map<string, string>, tip?: AiTip | null): Promise<void> {
   const { handle, list, ch } = ctx;
   await pool.query('DELETE FROM tg_posts WHERE handle = $1 AND part_of = $2 AND fixed_by IS NULL', [handle, post.id]);
   const key = (b: Extract<TgParsed, { kind: 'bet' }>) => `${b.match.id}|${b.market}|${normalizeTeam(b.pick || '')}`;
@@ -219,6 +228,17 @@ async function saveExtras(ctx: Ctx, post: PagePost, main: Extract<TgParsed, { ki
       const o = slipFromOcr(t);
       found.push({ bet: b, text: `Квиток з альбому: ${b.match.team1} — ${b.match.team2}`, slip: o ? { status: o.status, stake: o.stake, currency: o.currency, payout: o.payout, odds: o.odds } : null });
     }
+  }
+  // one screenshot, several bets (two bet cards, a bet history's rows): the reader's «more», each with its own slip money
+  for (const m of tip?.isTip ? (tip.more || []).slice(0, 5) : []) {
+    const t: AiTip = { ...m, isTip: true, game: tip!.game };
+    const line = aiLine(t);
+    if (!line) continue;
+    const b0 = parseTgPost(line, post.at, list, ch.rules || {});
+    const b = roundsMarket(b0, t);
+    if (b.kind !== 'bet' || seen.has(key(b))) continue;
+    seen.add(key(b));
+    found.push({ bet: b, text: `Ставка зі скріну: ${line.replace(/\n/g, ' · ')}`, slip: m.status ? { status: m.status, stake: m.stake ?? null, currency: m.currency ?? null, payout: m.payout ?? null, odds: m.odds ?? null } : null });
   }
   // the caption: several bet lines, each read with the lines that are not bets (the match)
   const lines = post.text.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -483,12 +503,7 @@ async function handlePost(ctx: Ctx, post: PagePost, backfill: boolean): Promise<
   // a results summary («вчора 5/6»): kept as the channel's claim, compared with our results in the sheet
   if (tip?.report && (tip.report.won != null || tip.report.total != null) && !tip.isTip) parsed = { kind: 'other', reason: 'Підсумок' };
   // map totals / handicaps in rounds: the match from the parser, the market from the answer
-  if (tip?.isTip && (tip.market === 'map_total' || tip.market === 'map_handicap') && parsed.kind === 'bet' && tip.line != null) {
-    const n = tip.map || 1;
-    parsed = tip.market === 'map_total'
-      ? { ...parsed, market: `Map ${n} Total ${tip.over === false ? 'Under' : 'Over'} ${Math.abs(tip.line)}`, pick: '' }
-      : { ...parsed, market: `Map ${n} Handicap ${tip.line > 0 ? '+' : '-'}${Math.abs(tip.line)}` };
-  }
+  if (tip?.isTip) parsed = roundsMarket(parsed, tip);
   // an express: every leg is read like a single, the bet is won when all legs are
   let legs: Leg[] | null = null;
   if (tip?.isTip && tip.market === 'express' && tip.legs?.length) {
@@ -559,7 +574,7 @@ async function handlePost(ctx: Ctx, post: PagePost, backfill: boolean): Promise<
     await pool.query('UPDATE tg_posts SET doubt = $3, bookmaker = $4 WHERE handle = $1 AND post_id = $2 AND fixed_by IS NULL', [handle, post.id, doubt, book]);
     if (book && !tip?.bookmaker) await pool.query(`UPDATE tg_channels SET profile = jsonb_set(profile, '{bookmakers}', COALESCE(profile->'bookmakers', '{}'::jsonb) || jsonb_build_object($2::text, COALESCE((profile->'bookmakers'->>$2)::int, 0) + 1)) WHERE handle = $1`, [handle, book]).catch(() => {});
   }
-  if (parsed.kind === 'bet' && !post.poll) await saveExtras(ctx, post, parsed, rd.ocrBy).catch((e) => console.warn('[tg] extras:', (e as Error).message));
+  if (parsed.kind === 'bet' && !post.poll) await saveExtras(ctx, post, parsed, rd.ocrBy, tip).catch((e) => console.warn('[tg] extras:', (e as Error).message));
   if (slip && parsed.kind === 'bet') { await applySlip(handle, post.id, slip); await markOddStake(handle, post.id).catch(() => {}); }
   // «Результат»: the post shows its own slip (won / lost), the tip and its money stay counted once — on the first post
   else if (slip && parsed.kind === 'other' && parsed.reason === 'Результат') await pool.query('UPDATE tg_posts SET slip = $3, stake = $4, currency = $5, payout = $6 WHERE handle = $1 AND post_id = $2', [handle, post.id, slip.status, slip.stake, slip.currency, slip.payout]);
