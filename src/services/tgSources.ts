@@ -410,7 +410,8 @@ async function applySlip(handle: string, postId: number, slip: Slip, keepMoney =
   await pool.query(
     `UPDATE tg_posts SET slip = CASE WHEN $9 AND slip IS NOT NULL THEN slip ELSE $3 END, -- a post keeps what its own slip shows («очікується»); the result comes from the later one
         stake = CASE WHEN $7 AND stake IS NOT NULL THEN stake ELSE COALESCE($4, stake) END,
-        currency = CASE WHEN $7 AND currency IS NOT NULL THEN currency ELSE COALESCE($5, currency,
+        -- the channel's own currency, set by the admin (a site's coins are roubles): always that one
+        currency = CASE WHEN $7 AND currency IS NOT NULL THEN currency ELSE COALESCE((SELECT ch.profile->>'currency' FROM tg_channels ch WHERE ch.handle = $1), $5, currency,
           -- the slip's sum came without its sign (OCR lost «₽»): the channel's one currency, when it always uses one
           CASE WHEN COALESCE($4, stake) IS NOT NULL THEN (SELECT c.currency FROM tg_posts c WHERE c.handle = $1 AND c.currency IS NOT NULL
             GROUP BY c.currency HAVING count(*) >= 3 AND count(*) >= 0.9 * (SELECT count(*) FROM tg_posts a WHERE a.handle = $1 AND a.currency IS NOT NULL)) END) END,

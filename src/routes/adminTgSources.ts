@@ -173,7 +173,7 @@ tg.get('/admin/tg-sources', requireAuth, requireAdmin, async (c) => {
       posts7d: wk.length, tips7d: tips, unknown7d: unk, recognized: tips + unk ? Math.round((tips / (tips + unk)) * 100) : null,
       settled: settled.length, wins, winrate: settled.length ? Math.round((wins / settled.length) * 100) : null,
       roi: priced.length ? Math.round((profit / priced.length) * 100) : null, pending: ps.filter((p) => p.kind === 'bet' && !p.result).length,
-      users, skill: skillOf(ch.handle), bookmakers: Object.entries(((ch as { profile?: { bookmakers?: Record<string, number> } }).profile?.bookmakers) || {}).sort((x, y) => y[1] - x[1]).slice(0, 4).map(([k]) => k), rereading: rereading.get(ch.handle) || 0, money: moneyOf(ch.handle), daysDetail: days.map((d) => dayOf(ch.handle, d)), progress: progress.get(ch.handle) || null,
+      users, skill: skillOf(ch.handle), currency: ((ch as { profile?: { currency?: string } }).profile?.currency) || null, bookmakers: Object.entries(((ch as { profile?: { bookmakers?: Record<string, number> } }).profile?.bookmakers) || {}).sort((x, y) => y[1] - x[1]).slice(0, 4).map(([k]) => k), rereading: rereading.get(ch.handle) || 0, money: moneyOf(ch.handle), daysDetail: days.map((d) => dayOf(ch.handle, d)), progress: progress.get(ch.handle) || null,
       all: { posts: n(a?.total), tips: tipsAll, unknown: unkAll, other: n(a?.other), repeats: n(a?.repeats), won: wonAll, lost: lostAll, pending: n(a?.pending),
         recognized: tipsAll + unkAll ? Math.round((tipsAll / (tipsAll + unkAll)) * 100) : null, winrate: wonAll + lostAll ? Math.round((wonAll / (wonAll + lostAll)) * 100) : null,
         profit: pricedAll ? profitAll : null, roi: pricedAll ? Math.round(profitAll / pricedAll) : null, firstAt: a?.first_at ?? null,
@@ -439,6 +439,20 @@ tg.post('/admin/tg-sources/:handle/public', requireAuth, requireAdmin, async (c)
   const { rowCount } = await pool.query('UPDATE tg_channels SET is_test = $2 WHERE handle = $1', [handle, !b.shown]);
   if (!rowCount) return c.json({ error: 'Канал не знайдено' }, 404);
   audit(actor, 'POST', `/admin/tg-sources/${handle}/public`, { shown: !!b.shown });
+  return c.json({ ok: true });
+});
+
+/** POST /api/admin/tg-sources/:handle/currency {currency} — the currency of the channel's slips (a site's coins are roubles); null = as read.
+ *  Its slips already read take it at once. */
+tg.post('/admin/tg-sources/:handle/currency', requireAuth, requireAdmin, async (c) => {
+  const actor = c.get('user'), handle = c.req.param('handle') || '';
+  const b = await c.req.json().catch(() => ({})) as { currency?: string | null };
+  const cur = b.currency ? String(b.currency).toUpperCase() : null;
+  if (cur && !['RUB', 'UAH', 'USD', 'USDT', 'EUR', 'KZT'].includes(cur)) return c.json({ error: 'Невідома валюта' }, 400);
+  const { rowCount } = await pool.query(`UPDATE tg_channels SET profile = CASE WHEN $2::text IS NULL THEN COALESCE(profile, '{}'::jsonb) - 'currency' ELSE COALESCE(profile, '{}'::jsonb) || jsonb_build_object('currency', $2::text) END WHERE handle = $1`, [handle, cur]);
+  if (!rowCount) return c.json({ error: 'Канал не знайдено' }, 404);
+  if (cur) await pool.query(`UPDATE tg_posts SET currency = $2 WHERE handle = $1 AND (stake IS NOT NULL OR payout IS NOT NULL)`, [handle, cur]);
+  audit(actor, 'POST', `/admin/tg-sources/${handle}/currency`, { currency: cur });
   return c.json({ ok: true });
 });
 
