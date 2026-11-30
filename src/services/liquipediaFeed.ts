@@ -645,6 +645,19 @@ export function liquipediaPagesInfo(): { pages: number; added: number; empty: nu
   };
 }
 
+/** One Liquipedia page's HTML through the shared limiter and the 429 pause ('' when cooling, paused or failed) — for the predictor's archive. */
+export async function lpPageHtml(game: 'cs2' | 'dota2', page: string): Promise<string> {
+  if (isOpen(LIQUIPEDIA_PARSER) || coolUntil > Date.now()) return '';
+  return limited(async () => {
+    try {
+      const res = await lpFetch(`https://liquipedia.net/${WIKI[game]}/api.php?${new URLSearchParams({ action: 'parse', page, format: 'json', prop: 'text' })}`, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(45_000) });
+      if (!res.ok) return '';
+      const json: any = await res.json();
+      return typeof json?.parse?.text === 'string' ? json.parse.text : json?.parse?.text?.['*'] || '';
+    } catch { return ''; }
+  });
+}
+
 /** Map scores of one finished CS2 match (its Liquipedia match page) — for the Telegram tips on one map. One rate-limited call. */
 export async function fetchMatchMaps(matchPage: string): Promise<{ map: string; score1: number | null; score2: number | null }[]> {
   if (isOpen(LIQUIPEDIA_PARSER)) return [];

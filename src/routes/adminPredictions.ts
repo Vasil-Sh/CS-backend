@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { requireAuth, requireAdmin } from '../middleware/auth';
 import { pool } from '../db/client';
 import { getRisk, predictionDetail, predictionsReport, setRisk } from '../services/predictor';
+import { archiveStatus, refreshArchive } from '../services/archiveFeed';
 
 const pr = new Hono();
 
@@ -21,6 +22,14 @@ pr.put('/admin/predictions/risk', requireAuth, requireAdmin, async (c) => {
   void pool.query(`INSERT INTO admin_audit_log(actor_id, actor_name, action, target, details, status) VALUES($1,$2,'PUT','/admin/predictions/risk',$3,'success')`, [u.userId, u.username, JSON.stringify(r)])
     .catch((e) => console.warn('[predictions] audit failed:', (e as Error).message));
   return c.json(r);
+});
+
+/** GET /api/admin/predictions/archive — the long history: matches per game, the oldest date, the CS2 tournaments read, transfers, the patch. */
+pr.get('/admin/predictions/archive', requireAuth, requireAdmin, async (c) => c.json(await archiveStatus()));
+/** POST /api/admin/predictions/archive — run the loaders now (each keeps its own gentle pace). */
+pr.post('/admin/predictions/archive', requireAuth, requireAdmin, async (c) => {
+  void refreshArchive(true).catch(() => {});
+  return c.json({ ok: true });
 });
 
 /** GET /api/admin/predictions/:id — one match: maps, form, who played the day before. */

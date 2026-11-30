@@ -23,6 +23,7 @@ import { addPolymarket, polymarketEnabled, polymarketMatches, refreshPolymarket 
 import { addTgMarket } from './tgMarket';
 import { addAzuro, azuroEnabled, azuroMatches, refreshAzuro } from './azuroFeed';
 import { settlePredictions, snapshotPredictions } from './predictor';
+import { refreshArchive } from './archiveFeed';
 import { pool } from '../db/client';
 
 /** Kept for callers: the Liquipedia feed is the only one now. */
@@ -259,6 +260,7 @@ export async function fetchTodayMatches(game: 'dota2' | 'cs2'): Promise<TipsGgMa
   if (oddspapiEnabled() && !isNight()) void refreshOddsPapi().catch(() => {}); // no-op unless its schedule is due
   if (game === 'cs2' && citoEnabled()) void refreshCito().catch(() => {}); // no-op unless its share of the month is due
   if (pandascoreEnabled()) void refreshPandaScore().catch(() => {}); // no-op unless 10 min have passed
+  void refreshArchive().catch(() => {}); // the predictor's long history: OpenDota / Liquipedia, each at its own gentle pace
   if (polymarketEnabled()) void refreshPolymarket().catch(() => {}); // no-op unless 15 min have passed
   if (azuroEnabled()) void refreshAzuro().catch(() => {}); // no-op unless 15 min have passed
   const today = new Date().toISOString().slice(0, 10);

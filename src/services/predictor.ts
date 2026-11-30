@@ -6,7 +6,9 @@ import type { TipsGgMatch } from './matchTypes';
 import { aliasResolver } from './matchFeed';
 import { generateLogoFallback } from './createMatchesRouter';
 import { lookupDota2LocalLogoRank, lookupLocalLogoRank } from './logoStore';
-import { bestDecision, bestOf, cleanRisk, marketsOf, sureness, stakePct, tipMarketKey, type Market, type Prices, type Risk } from './predictorMarkets';
+import { bestDecision, bestOf, cleanRisk, mapPlan, marketsOf, sureness, stakePct, tipMarketKey, type Market, type MapStat, type Prices, type Risk } from './predictorMarkets';
+import { dotaPatch } from './archiveFeed';
+import { normalizeTeam } from '../utils/matchUtils';
 
 export type Game = 'cs2' | 'dota2';
 export type Source = 'market' | 'elo' | 'rank' | 'pm' | 'tg';
@@ -136,15 +138,80 @@ let elo: { at: number; book: EloBook; key: (g: string, n: string) => string } | 
 let weights: { at: number; w: Record<Source, number>; learned: boolean } = { at: 0, w: DEFAULT_WEIGHTS, learned: false };
 const lastSnap: Record<Game, number> = { cs2: 0, dota2: 0 };
 
+/** A finished series from either history: our feed's archive (matches_history) and the long one (match_archive: OpenDota, Liquipedia). */
+export interface HistRow { game: string; team1: string; team2: string; score1: number; score2: number; at: number; type: string | null; tournament: string | null; maps: { map: string | null; s1: number | null; s2: number | null }[] }
+/** Both histories of the last `days` days; a series in both (the same pair a day apart) is taken once, from our feed's. */
+export function mergeHistories(feed: HistRow[], archive: HistRow[]): HistRow[] {
+  const k = (r: HistRow, d: number) => { const p = [normalizeTeam(r.team1), normalizeTeam(r.team2)].sort().join('|'); return `${r.game}|${p}|${Math.floor(r.at / 86_400_000) + d}`; };
+  const seen = new Set(feed.map((r) => k(r, 0)));
+  return [...feed, ...archive.filter((r) => !seen.has(k(r, 0)) && !seen.has(k(r, -1)) && !seen.has(k(r, 1)))];
+}
+export async function histRows(game: Game | null, days: number): Promise<HistRow[]> {
+  const g = game ? 'AND game = $2' : '', args = game ? [days, game] : [days];
+  const feed = (await pool.query<{ game: string; team1: string; team2: string; score1: number; score2: number; at: Date; match_type: string | null; tournament: string | null; maps: { map: string; score1: number | null; score2: number | null }[] | null }>(
+    `SELECT game, team1, team2, score1, score2, COALESCE(start_at, date::timestamptz) AS at, match_type, tournament, maps FROM matches_history
+      WHERE status = 'finished' AND score1 IS NOT NULL AND score2 IS NOT NULL AND score1 <> score2 AND date > CURRENT_DATE - $1::int ${g}`, args).catch(() => ({ rows: [] as never[] }))).rows
+    .map((r) => ({ game: r.game, team1: r.team1, team2: r.team2, score1: r.score1, score2: r.score2, at: new Date(r.at).getTime(), type: r.match_type, tournament: r.tournament, maps: (r.maps || []).map((m) => ({ map: m.map, s1: m.score1, s2: m.score2 })) }));
+  const arch = (await pool.query<{ game: string; team1: string; team2: string; score1: number; score2: number; start_at: Date; match_type: string | null; tournament: string | null; maps: { map: string | null; s1: number | null; s2: number | null; w: 1 | 2 }[] | null }>(
+    `SELECT game, team1, team2, score1, score2, start_at, match_type, tournament, maps FROM match_archive WHERE score1 <> score2 AND start_at > now() - make_interval(days => $1::int) ${g}`, args).catch(() => ({ rows: [] as never[] }))).rows
+    .map((r) => ({ game: r.game, team1: r.team1, team2: r.team2, score1: r.score1, score2: r.score2, at: new Date(r.start_at).getTime(), type: r.match_type, tournament: r.tournament, maps: (r.maps || []).map((m) => ({ map: m.map, s1: m.s1 ?? (m.w === 1 ? 1 : 0), s2: m.s2 ?? (m.w === 2 ? 1 : 0) })) }));
+  return mergeHistories(feed, arch);
+}
+
 async function eloBook() {
   if (elo && Date.now() - elo.at < 60 * 60_000) return elo;
   const res = { cs2: await aliasResolver('cs2'), dota2: await aliasResolver('dota2') };
   const key = (g: string, n: string) => `${g}:${(g === 'dota2' ? res.dota2 : res.cs2)(n)}`;
-  const { rows } = await pool.query<{ game: string; team1: string; team2: string; score1: number; score2: number; at: Date; match_type: string | null }>(
-    `SELECT game, team1, team2, score1, score2, COALESCE(start_at, date::timestamptz) AS at, match_type FROM matches_history
-      WHERE status = 'finished' AND score1 IS NOT NULL AND score2 IS NOT NULL AND score1 <> score2 AND date > CURRENT_DATE - 400`);
-  elo = { at: Date.now(), book: buildElo(rows.map((r) => ({ ...r, at: new Date(r.at).getTime(), type: r.match_type })), key), key };
+  // 2 years: our feed's archive and the long history (OpenDota for Dota, Liquipedia for CS2)
+  const rows = await histRows(null, 730);
+  elo = { at: Date.now(), book: buildElo(rows.map((r) => ({ game: r.game, team1: r.team1, team2: r.team2, score1: r.score1, score2: r.score2, at: r.at, type: r.type })), key), key };
   return elo;
+}
+
+// ── what the match is played under: each team's maps (3 months), a roster change (30 days), the last game, a new Dota patch ──
+export interface Context { maps: Map<string, Map<string, MapStat>>; pool: string[]; changed: Map<string, string>; lastAt: Map<string, number>; patchAt: number | null; patch: string | null }
+let ctxCache: Partial<Record<Game, { at: number; c: Context }>> = {};
+async function context(game: Game, resolve: (n: string) => string): Promise<Context> {
+  const hit = ctxCache[game];
+  if (hit && Date.now() - hit.at < 30 * 60_000) return hit.c;
+  const rows = await histRows(game, 90);
+  const maps = new Map<string, Map<string, MapStat>>(), plays = new Map<string, number>(), lastAt = new Map<string, number>();
+  for (const h of rows) {
+    const k1 = resolve(h.team1), k2 = resolve(h.team2);
+    for (const k of [k1, k2]) lastAt.set(k, Math.max(lastAt.get(k) || 0, h.at));
+    if (game !== 'cs2') continue;
+    for (const m of h.maps) {
+      if (!m.map || m.s1 == null || m.s2 == null || m.s1 === m.s2) continue;
+      plays.set(m.map, (plays.get(m.map) || 0) + 1);
+      for (const [k, won] of [[k1, m.s1 > m.s2], [k2, m.s2 > m.s1]] as const) {
+        const t = maps.get(k) || new Map<string, MapStat>(), st = t.get(m.map) || { n: 0, w: 0 };
+        st.n++; if (won) st.w++; t.set(m.map, st); maps.set(k, t);
+      }
+    }
+  }
+  // the active pool: the 7 maps played most these 3 months
+  const pool7 = [...plays.entries()].sort((a, b) => b[1] - a[1]).slice(0, 7).map(([m]) => m);
+  const changed = new Map<string, string>();
+  const tr = (await pool.query<{ date: string; from_team: string | null; to_team: string | null; role: string | null }>(
+    `SELECT date::text, from_team, to_team, role FROM team_transfers WHERE game = $1 AND date > CURRENT_DATE - 30 AND date <= CURRENT_DATE ORDER BY date DESC`, [game]).catch(() => ({ rows: [] as never[] }))).rows;
+  for (const t of tr) for (const team of [t.from_team, t.to_team]) if (team && !changed.has(resolve(team)) && !/coach/.test(t.role || '')) changed.set(resolve(team), t.role === 'stand-in' ? 'стендін' : 'зміна складу');
+  const p = game === 'dota2' ? await dotaPatch() : { name: null, date: null };
+  const c: Context = { maps, pool: pool7, changed, lastAt, patchAt: p.date, patch: p.name };
+  ctxCache[game] = { at: Date.now(), c };
+  return c;
+}
+/** How the context moves the inputs: a roster change or a fresh patch halves what old form says (Elo toward 50 %) and costs one point of trust;
+ *  a team that played the day before loses 2 points of chance; a qualifier or an online cup costs one point of trust. */
+export function contextEffect(o: { elo: number | null; changed1?: string; changed2?: string; freshPatch: boolean; tired1: boolean; tired2: boolean; qualifier: boolean; team1: string; team2: string }) {
+  const flags: string[] = [];
+  let shrink = 1, trust = 0, shift = 0;
+  if (o.changed1) { flags.push(`${o.team1}: ${o.changed1}`); shrink *= 0.5; trust--; }
+  if (o.changed2) { flags.push(`${o.team2}: ${o.changed2}`); shrink *= o.changed1 ? 1 : 0.5; trust -= o.changed1 ? 0 : 1; }
+  if (o.freshPatch) { flags.push('новий патч'); shrink *= 0.7; trust--; }
+  if (o.tired1 && !o.tired2) { flags.push(`${o.team1} грали вчора`); shift -= 0.02; }
+  if (o.tired2 && !o.tired1) { flags.push(`${o.team2} грали вчора`); shift += 0.02; }
+  if (o.qualifier) { flags.push('відбір / онлайн'); trust--; }
+  return { elo: o.elo == null ? null : 0.5 + (o.elo - 0.5) * shrink, flags, trust: Math.max(-2, trust), shift };
 }
 
 async function currentWeights() {
@@ -209,22 +276,34 @@ export async function snapshotPredictions(game: Game, list: TipsGgMatch[]): Prom
   const ahead = list.filter((m) => m.status === 'upcoming' && Date.parse(m.startDate) > Date.now() && Date.parse(m.startDate) < Date.now() + 48 * 3_600_000);
   if (!ahead.length) return 0;
   const { book, key } = await eloBook(), { w } = await currentWeights(), risk = await getRisk(), tgp = await tgPrices(game, ahead);
+  const resolve = await aliasResolver(game), ctx = await context(game, resolve);
   let n = 0;
   for (const m of ahead) {
     const a = key(game, m.nameTeam1), b = key(game, m.nameTeam2);
     const ra = book.rating.get(a), rb = book.rating.get(b);
+    const k1 = resolve(m.nameTeam1), k2 = resolve(m.nameTeam2), start = Date.parse(m.startDate);
+    const tiredOf = (k: string) => { const t = ctx.lastAt.get(k); return !!t && t < start && start - t < 24 * 3_600_000; };
+    const ce = contextEffect({ elo: ra != null && rb != null ? eloChance(ra, rb) : null, changed1: ctx.changed.get(k1), changed2: ctx.changed.get(k2),
+      freshPatch: !!ctx.patchAt && start - ctx.patchAt < 14 * 86_400_000 && start > ctx.patchAt, tired1: tiredOf(k1), tired2: tiredOf(k2),
+      qualifier: /qualif|відбір|\bopen\b|online/i.test(`${m.tournament || ''} ${m.stage || ''}`), team1: m.nameTeam1, team2: m.nameTeam2 });
     const r = pick({
-      elo: ra != null && rb != null ? eloChance(ra, rb) : null, eloGames: [book.games.get(a) || 0, book.games.get(b) || 0], // the world ranking: the feed's, else the local ranking store (HLTV for CS, our own for Dota) — as the app shows it
+      elo: ce.elo, eloGames: [book.games.get(a) || 0, book.games.get(b) || 0], // the world ranking: the feed's, else the local ranking store (HLTV for CS, our own for Dota) — as the app shows it
       rank1: m.positionTeam1 ?? rankOf(game, m.nameTeam1), rank2: m.positionTeam2 ?? rankOf(game, m.nameTeam2),
       coeff1: m.coeff1, coeff2: m.coeff2, open1: m.openCoeff1, open2: m.openCoeff2,
       pm1: m.pmCoeff1, pm2: m.pmCoeff2, az1: m.azCoeff1, az2: m.azCoeff2, tg1: m.tgCoeff1, tg2: m.tgCoeff2, tgChannels: m.tgChannels, type: m.type, tier: m.tier,
     }, w);
+    if (ce.shift) r.p1 = Math.min(0.97, Math.max(0.03, r.p1 + ce.shift));
+    r.flags.push(...ce.flags);
+    // CS2: the likely veto from both teams' maps; its first map's own chance goes into «на карті 1»
+    const plan = game === 'cs2' && ctx.pool.length >= 5 ? mapPlan(ctx.pool, ctx.maps.get(k1) || new Map(), ctx.maps.get(k2) || new Map(), bestOf(m.type)) : null;
+    const m1 = plan?.likely[0] ? plan.rows.find((x) => x.map === plan.likely[0]) : null;
     // every bet on the match, the best one under the admin's limits; how sure; the stake
     const prices: Prices = { ...(tgp.get(m.id) || {}) };
     if (r.price) { prices.win1 = { c: r.price.c1, src: r.price.src }; prices.win2 = { c: r.price.c2, src: r.price.src }; }
-    const ms = marketsOf(r.p1, m.type, m.nameTeam1, m.nameTeam2, prices);
+    const ms = marketsOf(r.p1, m.type, m.nameTeam1, m.nameTeam2, prices, m1 && m1.p != null && m1.a.n + m1.b.n >= 4 ? { map: m1.map, p: m1.p } : null);
     const minGames = Math.min(book.games.get(a) || 0, book.games.get(b) || 0), bo1 = bestOf(m.type) === 1;
-    const sure = sureness([r.market, r.elo, r.rank, r.pm, r.tg].filter((v): v is number => v != null), r.rank != null ? Math.max(minGames, 8) : minGames, bo1);
+    const sure0 = sureness([r.market, r.elo, r.rank, r.pm, r.tg].filter((v): v is number => v != null), r.rank != null ? Math.max(minGames, 8) : minGames, bo1);
+    const sure = { ...sure0, conf: Math.max(1, sure0.conf + ce.trust) };
     const opens: Record<string, number | null | undefined> = { win1: m.openCoeff1, win2: m.openCoeff2 };
     const dec = bestDecision(ms, {
       conf: sure.conf, bo1, lowTier: m.tier === 'C' || m.tier === 'D', hard: r.flags.includes('мало історії') || r.flags.includes('джерела розходяться'), risk,
@@ -372,33 +451,32 @@ export async function predictionDetail(id: string) {
   const r = (await pool.query(`SELECT * FROM predictions WHERE match_id = $1`, [id])).rows[0];
   if (!r) return null;
   const game = r.game as Game, resolve = await aliasResolver(game), k1 = resolve(r.team1), k2 = resolve(r.team2);
-  const hist = (await pool.query<{ team1: string; team2: string; score1: number; score2: number; start_at: Date | null; date: string; maps: { map: string; score1: number | null; score2: number | null }[] | null }>(
-    `SELECT team1, team2, score1, score2, start_at, date::text, maps FROM matches_history WHERE game = $1 AND status = 'finished' AND date > CURRENT_DATE - 90 AND score1 IS NOT NULL`, [game]).catch(() => ({ rows: [] as never[] }))).rows;
-  const maps = new Map<string, { a: [number, number]; b: [number, number] }>();
+  // both histories: our feed's and the long one (OpenDota / Liquipedia), 3 months
+  const hist = await histRows(game, 90);
   const form: Record<string, ('W' | 'L')[]> = { a: [], b: [] };
   const lastAt: Record<string, number> = {};
-  for (const h of [...hist].sort((x, y) => Date.parse(String(y.start_at || y.date)) - Date.parse(String(x.start_at || x.date)))) {
+  for (const h of [...hist].sort((x, y) => y.at - x.at)) {
     const s1 = resolve(h.team1), s2 = resolve(h.team2);
     for (const [who, key] of [['a', k1], ['b', k2]] as const) {
       const side = s1 === key ? 1 : s2 === key ? 2 : 0;
       if (!side) continue;
-      const at = Date.parse(String(h.start_at || h.date));
-      if (!lastAt[who]) lastAt[who] = at;
+      if (!lastAt[who]) lastAt[who] = h.at;
       if (form[who].length < 5 && h.score1 !== h.score2) form[who].push((side === 1) === (h.score1 > h.score2) ? 'W' : 'L');
-      for (const mp of h.maps || []) {
-        if (!mp.map || mp.score1 == null || mp.score2 == null || mp.score1 === mp.score2) continue;
-        const e = maps.get(mp.map) || { a: [0, 0], b: [0, 0] }, won = (side === 1) === (mp.score1 > mp.score2);
-        e[who][1]++; if (won) e[who][0]++;
-        maps.set(mp.map, e);
-      }
     }
   }
   const start = Date.parse(String(r.start_at));
+  const ctx = await context(game, resolve);
+  const plan = game === 'cs2' && ctx.pool.length >= 3 ? mapPlan(ctx.pool, ctx.maps.get(k1) || new Map(), ctx.maps.get(k2) || new Map(), bestOf(r.match_type)) : null;
+  const pctOf = (st: MapStat) => (st.n ? Math.round((st.w / st.n) * 100) : null);
   return {
     matchId: r.match_id,
-    maps: [...maps.entries()].map(([map, e]) => ({ map, a: e.a[1] ? Math.round((e.a[0] / e.a[1]) * 100) : null, aN: e.a[1], b: e.b[1] ? Math.round((e.b[0] / e.b[1]) * 100) : null, bN: e.b[1] })).sort((x, y) => (y.aN + y.bN) - (x.aN + x.bN)).slice(0, 9),
+    maps: (plan?.rows || []).filter((x) => x.a.n + x.b.n > 0 || x.tag)
+      .map((x) => ({ map: x.map, a: pctOf(x.a), aN: x.a.n, b: pctOf(x.b), bN: x.b.n, tag: x.tag ? x.tag.replace(/ A$/, ` ${r.team1}`).replace(/ B$/, ` ${r.team2}`) : null, p: x.p })),
+    likely: plan?.likely || [],
     form,
     // played within a day before the start
     tired: { a: !!lastAt.a && start - lastAt.a < 24 * 3_600_000 && start > lastAt.a, b: !!lastAt.b && start - lastAt.b < 24 * 3_600_000 && start > lastAt.b },
+    roster: { a: ctx.changed.get(k1) ?? null, b: ctx.changed.get(k2) ?? null },
+    patch: game === 'dota2' && ctx.patch ? { name: ctx.patch, fresh: !!ctx.patchAt && start - ctx.patchAt < 14 * 86_400_000 } : null,
   };
 }

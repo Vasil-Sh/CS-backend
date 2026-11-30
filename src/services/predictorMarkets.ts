@@ -40,7 +40,7 @@ export function mapChance(p: number, n: number): number {
 export interface Prices { win1?: MarketPrice | null; win2?: MarketPrice | null; [key: string]: MarketPrice | null | undefined }
 
 /** Every bet on the match with our chance and its price (if any). For BO3: win, 2:0, +1.5, the total of maps, map 1. */
-export function marketsOf(p1: number, type: string | null | undefined, t1: string, t2: string, prices: Prices): Market[] {
+export function marketsOf(p1: number, type: string | null | undefined, t1: string, t2: string, prices: Prices, map1?: { map: string; p: number } | null): Market[] {
   const n = bestOf(type), q = mapChance(p1, n);
   const out: Market[] = [];
   const add = (key: string, label: string, sub: string, pick: 1 | 2 | null, p: number) => {
@@ -58,8 +58,10 @@ export function marketsOf(p1: number, type: string | null | undefined, t1: strin
     add('under2.5', 'Тотал карт менше 2.5', 'хтось виграє 2:0', null, q * q + (1 - q) * (1 - q));
   }
   if (n >= 2) {
-    add('map1:1', `${t1} на карті 1`, 'карта 1', 1, q);
-    add('map1:2', `${t2} на карті 1`, 'карта 1', 2, 1 - q);
+    // the likely first map known (the vetoes from both teams' maps): its own chance, half and half with the series' one-map chance
+    const m1 = map1 ? (q + map1.p) / 2 : q, sub = map1 ? `карта 1 · ймовірно ${map1.map}` : 'карта 1';
+    add('map1:1', `${t1} на карті 1`, sub, 1, m1);
+    add('map1:2', `${t2} на карті 1`, sub, 2, 1 - m1);
   }
   return out;
 }
@@ -138,4 +140,43 @@ export function bestDecision(ms: Market[], o: { conf: number; bo1: boolean; lowT
   if (fav && fav.p >= 0.7 && (fav.edge ?? -1) >= -0.02 && ok(fav) && !o.bo1 && !o.lowTier) return { market: fav, verdict: 'safe', why };
   if (sorted[0] && o.risk.noAgainstMove && o.movedAgainst(sorted[0])) why.push('кф рухається проти');
   return { market: sorted[0], verdict: 'skip', why };
+}
+
+// ── maps: each team's maps over 3 months → the likely vetoes and the chance on each map (CS2) ──
+export interface MapStat { n: number; w: number }
+export interface MapRow { map: string; a: MapStat; b: MapStat; tag: string | null; p: number | null }
+export interface MapPlan { rows: MapRow[]; likely: string[] }
+const wr = (s: MapStat | undefined) => ((s?.w ?? 0) + 1) / ((s?.n ?? 0) + 2);
+/** Team A's chance on a map from both teams' win rates there (log5, smoothed); null when neither played it. */
+export function mapEdge(a: MapStat | undefined, b: MapStat | undefined): number | null {
+  if (!(a?.n || b?.n)) return null;
+  const x = wr(a), y = wr(b);
+  return Math.round(((x * (1 - y)) / (x * (1 - y) + y * (1 - x))) * 1000) / 1000;
+}
+/** The likely veto (team 1 bans and picks first, as most brackets seed it): each bans its least played map, picks its best one,
+ *  the last map left is the decider. BO1: bans until one map is left. Tags: «бан A», «пік B», «вирішальна». */
+export function mapPlan(pool: string[], a: Map<string, MapStat>, b: Map<string, MapStat>, bo: number): MapPlan {
+  const left = [...pool], tag = new Map<string, string>(), likely: string[] = [];
+  const st = (side: 'A' | 'B') => (side === 'A' ? a : b);
+  const ban = (side: 'A' | 'B') => {
+    if (left.length <= 1) return;
+    const m = [...left].sort((x, y) => (st(side).get(x)?.n ?? 0) - (st(side).get(y)?.n ?? 0) || wr(st(side).get(x)) - wr(st(side).get(y)))[0];
+    left.splice(left.indexOf(m), 1); tag.set(m, `бан ${side}`);
+  };
+  const pickOne = (side: 'A' | 'B') => {
+    if (left.length <= 1) return;
+    const played = left.filter((x) => (st(side).get(x)?.n ?? 0) >= 2);
+    const m = [...(played.length ? played : left)].sort((x, y) => wr(st(side).get(y)) - wr(st(side).get(x)) || (st(side).get(y)?.n ?? 0) - (st(side).get(x)?.n ?? 0))[0];
+    left.splice(left.indexOf(m), 1); tag.set(m, `пік ${side}`); likely.push(m);
+  };
+  if (pool.length >= 3) {
+    if (bo >= 2) {
+      ban('A'); ban('B'); pickOne('A'); pickOne('B');
+      if (bo >= 5) { pickOne('A'); pickOne('B'); }
+      while (left.length > 1) { ban(tag.size % 2 ? 'B' : 'A'); }
+    } else { while (left.length > 1) ban([...tag.values()].filter((t) => t.startsWith('бан')).length % 2 ? 'B' : 'A'); }
+    if (left[0]) { tag.set(left[0], 'вирішальна'); likely.push(left[0]); }
+  }
+  const rows = pool.map((map) => ({ map, a: a.get(map) ?? { n: 0, w: 0 }, b: b.get(map) ?? { n: 0, w: 0 }, tag: tag.get(map) ?? null, p: mapEdge(a.get(map), b.get(map)) }));
+  return { rows, likely };
 }

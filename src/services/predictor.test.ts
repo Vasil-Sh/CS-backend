@@ -118,3 +118,48 @@ describe('markets', () => {
     expect(tipWon('map1:1', 2, 1, 1)).toBe(true);
   });
 });
+
+describe('the long history and the context', () => {
+  it('a series in both histories (a day apart) is taken once, from our feed', async () => {
+    const { mergeHistories } = await import('./predictor');
+    const day = Date.UTC(2026, 10, 20);
+    const row = (t1: string, t2: string, at: number) => ({ game: 'cs2', team1: t1, team2: t2, score1: 2, score2: 1, at, type: 'BO3', tournament: null, maps: [] });
+    const out = mergeHistories([row('Natus Vincere', 'G2', day)], [row('G2 Esports', 'Natus Vincere', day + 86_400_000), row('FaZe', 'MOUZ', day)]);
+    expect(out.map((r) => r.team1)).toEqual(['Natus Vincere', 'FaZe']);
+  });
+  it('a roster change and a fresh patch pull Elo toward 50 % and cost trust; playing yesterday costs 2 points', async () => {
+    const { contextEffect } = await import('./predictor');
+    const e = contextEffect({ elo: 0.7, changed1: 'стендін', freshPatch: true, tired1: false, tired2: true, qualifier: false, team1: 'Spirit', team2: 'Tundra' });
+    expect(e.elo).toBeCloseTo(0.5 + 0.2 * 0.5 * 0.7, 5);
+    expect(e.trust).toBe(-2);
+    expect(e.shift).toBeCloseTo(0.02, 5);
+    expect(e.flags).toEqual(['Spirit: стендін', 'новий патч', 'Tundra грали вчора']);
+    expect(contextEffect({ elo: 0.6, freshPatch: false, tired1: false, tired2: false, qualifier: false, team1: 'a', team2: 'b' })).toEqual({ elo: 0.6, flags: [], trust: 0, shift: 0 });
+  });
+});
+
+describe('maps: the likely veto', () => {
+  it('BO3: each bans its least played map, picks its best, the last one left decides', async () => {
+    const { mapPlan, marketsOf } = await import('./predictorMarkets');
+    const pool = ['Mirage', 'Inferno', 'Nuke', 'Ancient', 'Anubis', 'Dust2', 'Train'];
+    const st = (o: Record<string, [number, number]>) => new Map(Object.entries(o).map(([k, [n, w]]) => [k, { n, w }]));
+    const a = st({ Mirage: [14, 10], Inferno: [8, 4], Ancient: [6, 4], Anubis: [5, 3], Dust2: [4, 2], Train: [3, 1] }); // never Nuke
+    const b = st({ Inferno: [11, 8], Nuke: [8, 5], Ancient: [6, 3], Mirage: [5, 2], Dust2: [3, 1], Train: [2, 1] }); // never Anubis
+    const plan = mapPlan(pool, a, b, 3);
+    const tag = (m: string) => plan.rows.find((r) => r.map === m)?.tag;
+    expect(tag('Nuke')).toBe('бан A');
+    expect(tag('Anubis')).toBe('бан B');
+    expect(tag('Mirage')).toBe('пік A');
+    expect(tag('Inferno')).toBe('пік B');
+    expect(plan.likely).toHaveLength(3);
+    expect(plan.likely.slice(0, 2)).toEqual(['Mirage', 'Inferno']);
+    expect(tag(plan.likely[2])).toBe('вирішальна');
+    // A is stronger on Mirage: the chance there is above 50 %, and «на карті 1» moves toward it
+    const mir = plan.rows.find((r) => r.map === 'Mirage')!;
+    expect(mir.p!).toBeGreaterThan(0.6);
+    const plain = marketsOf(0.5, 'BO3', 'A', 'B', {}).find((m) => m.key === 'map1:1')!.p;
+    const withMap = marketsOf(0.5, 'BO3', 'A', 'B', {}, { map: 'Mirage', p: mir.p! }).find((m) => m.key === 'map1:1')!;
+    expect(withMap.p).toBeGreaterThan(plain);
+    expect(withMap.sub).toBe('карта 1 · ймовірно Mirage');
+  });
+});
