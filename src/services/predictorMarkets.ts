@@ -78,6 +78,7 @@ export function tipMarketKey(market: string, pick: string, t1: string, t2: strin
 
 export interface Risk {
   bank: number;          // the bank, in the admin's currency
+  currency: 'UAH' | 'USD'; // the bank's currency (only how the sums are shown)
   kelly: number;         // the part of Kelly (0.25)
   maxPct: number;        // the most on one bet, % of the bank
   minEdge: number;       // % — doubled for BO1 and tier C/D
@@ -86,13 +87,14 @@ export interface Risk {
   noBo1: boolean;        // no BO1 at all
   noAgainstMove: boolean; // not against the price falling for the other side
 }
-export const DEFAULT_RISK: Risk = { bank: 10000, kelly: 0.25, maxPct: 3, minEdge: 5, minConf: 3, perDay: 5, noBo1: false, noAgainstMove: true };
+export const DEFAULT_RISK: Risk = { bank: 10000, currency: 'UAH', kelly: 0.25, maxPct: 3, minEdge: 5, minConf: 3, perDay: 5, noBo1: false, noAgainstMove: true };
 export function cleanRisk(x: Partial<Risk> | null | undefined): Risk {
   const r = { ...DEFAULT_RISK, ...(x || {}) };
   const num = (v: unknown, lo: number, hi: number, d: number) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
   return {
     bank: num(r.bank, 0, 1e9, DEFAULT_RISK.bank), kelly: num(r.kelly, 0.05, 1, DEFAULT_RISK.kelly), maxPct: num(r.maxPct, 0.5, 25, DEFAULT_RISK.maxPct),
     minEdge: num(r.minEdge, 0, 50, DEFAULT_RISK.minEdge), minConf: Math.round(num(r.minConf, 1, 5, DEFAULT_RISK.minConf)), perDay: Math.round(num(r.perDay, 1, 50, DEFAULT_RISK.perDay)),
+    currency: r.currency === 'USD' ? 'USD' : 'UAH',
     noBo1: !!r.noBo1, noAgainstMove: !!r.noAgainstMove,
   };
 }
