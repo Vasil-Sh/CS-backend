@@ -180,9 +180,29 @@ export async function explainTip(r: { match_id: string | null; team1: string; te
   return `матч ${f.h.match_id} ${f.h.score1}:${f.h.score2}; сторінка матчу: ${fm?.matchPage || 'немає'}; турнір: ${fm?.tournamentPage || 'немає'}; карти в стрічці: ${fm?.maps?.length ? JSON.stringify(fm.maps) : 'немає'}; переможець карти ${mm[1]}: ${w ?? 'невідомо'}`;
 }
 
+/** A live series score that already decides the market: «Total Maps Over 2.5» has won and «Under 2.5» has lost once a third map is certain (1:1 in a BO3). */
+export function decidedByLive(market: string, s1: number | null | undefined, s2: number | null | undefined): Res | null {
+  const t = /^Total Maps (Over|Under) (\d+\.5)$/i.exec(market);
+  if (!t || s1 == null || s2 == null) return null;
+  // maps still to come: none past the line yet, but a tied series (1:1 in a BO3, 2:2 in a BO5) always plays one more
+  const atLeast = s1 + s2 + (s1 === s2 && s1 > 0 ? 1 : 0);
+  if (atLeast <= Number(t[2])) return null;
+  return t[1].toLowerCase() === 'over' ? 'Win' : 'Loss';
+}
+/** The tip's own match is live and its score already decides the market (in the tip's team order). */
+function liveDecided(b: { matchId: string | null; team1: string; team2: string; market: string }): { res: Res; score: string; matchId: string } | null {
+  const m = b.matchId ? feedMatches().find((x) => x.id === b.matchId) : undefined;
+  if (!m || m.status !== 'live' || m.score1 == null || m.score2 == null) return null;
+  const o = pairOf(b.team1, b.team2, m.team1, m.team2);
+  const s1 = o === -1 ? m.score2 : m.score1, s2 = o === -1 ? m.score1 : m.score2;
+  const res = decidedByLive(b.market, s1, s2);
+  return res ? { res, score: `${s1}:${s2}`, matchId: m.id } : null;
+}
+
 async function betResult(game: string, day: string, b: { matchId: string | null; team1: string; team2: string; market: string; pick: string | null }): Promise<{ res: Res; score: string; matchId: string } | null> {
   const f = await findFinished(b.matchId, b.team1, b.team2, day);
-  if (!f || !(f.h.score1 || f.h.score2)) return null;
+  if (!f) return liveDecided(b); // still live: settled now only when the score already decides it
+  if (!(f.h.score1 || f.h.score2)) return null;
   if (/^Map \d/.test(b.market)) await loadMapsOnce(game, f.h.match_id, f.h.date, f.flip ? f.h.team2 : f.h.team1, f.flip ? f.h.team1 : f.h.team2);
   const s1 = f.flip ? f.h.score2! : f.h.score1!, s2 = f.flip ? f.h.score1! : f.h.score2!;
   const mm = /^Map (\d) Winner( \(no OT\))?$/.exec(b.market);
@@ -242,8 +262,15 @@ export async function verifyTips(): Promise<number> {
   await dedupeTips().catch((e) => console.warn('[tg] dedupe:', (e as Error).message));
   // a result we set while the tip's own match is still live or ahead came from another meeting of the pair: undone, checked again at the end
   const open = feedMatches().filter((m) => m.status !== 'finished').map((m) => m.id);
-  if (open.length) await pool.query(`UPDATE tg_posts SET our_result = NULL, score = NULL, mismatch = false, result = CASE WHEN settled_by = 'ours' THEN NULL ELSE result END,
-      settled_by = CASE WHEN settled_by = 'ours' THEN NULL ELSE settled_by END WHERE kind = 'bet' AND our_result IS NOT NULL AND match_id = ANY($1::text[]) AND posted_at > now() - interval '3 days'`, [open]);
+  if (open.length) {
+    const early = await pool.query<{ handle: string; post_id: number; match_id: string; market: string; team1: string; team2: string; our_result: string }>(
+      `SELECT handle, post_id, match_id, market, team1, team2, our_result FROM tg_posts WHERE kind = 'bet' AND our_result IS NOT NULL AND match_id = ANY($1::text[]) AND posted_at > now() - interval '3 days'`, [open]);
+    for (const r of early.rows) {
+      if (liveDecided({ matchId: r.match_id, team1: r.team1, team2: r.team2, market: r.market })?.res === r.our_result) continue; // decided by its own live score: kept
+      await pool.query(`UPDATE tg_posts SET our_result = NULL, score = NULL, mismatch = false, result = CASE WHEN settled_by = 'ours' THEN NULL ELSE result END,
+          settled_by = CASE WHEN settled_by = 'ours' THEN NULL ELSE settled_by END WHERE handle = $1 AND post_id = $2`, [r.handle, r.post_id]);
+    }
+  }
   const { rows } = await pool.query<{ handle: string; post_id: number; match_id: string | null; market: string; pick: string | null; team1: string; team2: string; game: string | null; day: string; result: string | null; legs: Leg[] | null }>(
     `SELECT handle, post_id, match_id, market, pick, team1, team2, game, to_char(posted_at AT TIME ZONE 'Europe/Kyiv', 'YYYY-MM-DD') AS day, result, legs FROM tg_posts
       WHERE kind = 'bet' AND our_result IS NULL AND posted_at > now() - interval '120 days' AND (team1 IS NOT NULL OR legs IS NOT NULL) ORDER BY posted_at LIMIT 400`);

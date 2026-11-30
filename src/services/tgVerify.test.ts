@@ -24,3 +24,13 @@ describe('our own check of the tips', () => {
     expect(placedLive('m1', '2026-11-26T09:30:00Z', feed)).toBe(false);
   });
 });
+
+describe('a live score that already decides the market', () => {
+  it('1:1 in a BO3: maps total over 2.5 has won, under 2.5 has lost; 1:0 decides nothing', async () => {
+    const { decidedByLive } = await import('./tgVerify');
+    expect(decidedByLive('Total Maps Under 2.5', 1, 1)).toBe('Loss');
+    expect(decidedByLive('Total Maps Over 2.5', 1, 1)).toBe('Win');
+    expect(decidedByLive('Total Maps Under 2.5', 1, 0)).toBeNull();
+    expect(decidedByLive('Match Winner', 1, 1)).toBeNull();
+  });
+});
