@@ -4,6 +4,7 @@
 import { pool } from '../db/client';
 import type { TipsGgMatch } from './matchTypes';
 import { aliasResolver } from './matchFeed';
+import { generateLogoFallback } from './createMatchesRouter';
 import { lookupDota2LocalLogoRank, lookupLocalLogoRank } from './logoStore';
 import { bestDecision, bestOf, cleanRisk, marketsOf, sureness, stakePct, tipMarketKey, type Market, type Prices, type Risk } from './predictorMarkets';
 
@@ -296,6 +297,8 @@ export async function settlePredictions(): Promise<number> {
 
 // ── the report ──
 const num = (v: unknown) => (v == null ? null : Number(v));
+/** The team's logo as the app shows it (an admin's upload, the local stores, tips.gg) — a path on this server. */
+const logoOf = (name: string, game: string): string | null => { try { return generateLogoFallback(name, game === 'dota2' ? 'dota2' : 'cs2'); } catch { return null; } };
 export async function predictionsReport() {
   await settlePredictions().catch(() => 0);
   const risk = await getRisk();
@@ -345,6 +348,7 @@ export async function predictionsReport() {
       const over = r.verdict === 'value' && !keep.has(r.match_id);
       return {
         matchId: r.match_id, game: r.game, team1: r.team1, team2: r.team2, start: r.start_at, type: r.match_type, tier: r.tier, tournament: r.tournament,
+        logo1: logoOf(r.team1, r.game), logo2: logoOf(r.team2, r.game),
         p1: num(r.p1), firstP1: num(r.first_p1), elo: num(r.elo_p1), rank: num(r.rank_p1), priceSrc: r.price_src, market: num(r.market_p1), pm: num(r.pm_p1), tg: num(r.tg_p1),
         coeff1: num(r.coeff1), coeff2: num(r.coeff2), open1: num(r.open1), open2: num(r.open2), verdict: over ? 'skip' : r.verdict, side: r.side, edge: num(r.edge),
         flags: [...(r.flags || []), ...(over ? ['поза лімітом дня'] : [])],
