@@ -99,10 +99,13 @@ async function mapWinner(game: string, day: string, t1: string, t2: string, n: n
 
 // ── the finished match of a tip ──
 interface Hist { match_id: string; team1: string; team2: string; score1: number | null; score2: number | null; date: string; start?: string | null }
-async function findFinished(matchId: string | null, team1: string, team2: string, day: string): Promise<{ h: Hist; flip: boolean } | null> {
+async function findFinished(matchId: string | null, team1: string, team2: string, day: string, postedAt?: string | null): Promise<{ h: Hist; flip: boolean } | null> {
+  // a meeting that began over 5 h before the post was over before it: the tip is about a later one
+  const tooEarly = (r: Hist) => !!postedAt && !!r.start && Date.parse(postedAt) - Date.parse(r.start) > 5 * 3_600_000;
   if (matchId && !matchId.startsWith('tg:')) {
     const r = (await pool.query<Hist>(`SELECT match_id, team1, team2, score1, score2, to_char(date, 'YYYY-MM-DD') AS date, start_at::text AS start FROM matches_history WHERE match_id = $1 AND status = 'finished'`, [matchId])).rows[0];
-    if (r) return { h: r, flip: pairOf(team1, team2, r.team1, r.team2) === -1 };
+    if (r && !tooEarly(r)) return { h: r, flip: pairOf(team1, team2, r.team1, r.team2) === -1 };
+    if (!r) {
     // the tip's own match is known and not over yet (live, ahead): no other meeting of the same pair settles it —
     // an earlier Liquid — Yandex 2:0 once settled a live bet on today's match
     const fm = feedMatches().find((x) => x.id === matchId);
@@ -110,12 +113,14 @@ async function findFinished(matchId: string | null, team1: string, team2: string
     // closed by a timeout with a score that cannot end the series (1:0 in a BO3): no result yet
     if (fm?.status === 'finished') return fm.score1 != null && fm.score2 != null && decidedScore(fm.score1, fm.score2, fm.type) ? { h: { match_id: fm.id, team1: fm.team1, team2: fm.team2, score1: fm.score1, score2: fm.score2, date: fm.start.slice(0, 10), start: fm.start }, flip: pairOf(team1, team2, fm.team1, fm.team2) === -1 } : null;
     if ((await pool.query('SELECT 1 FROM matches_history WHERE match_id = $1', [matchId])).rowCount) return null; // in history, not finished
+    } // linked to an earlier meeting of the pair: the pair search below finds the later one
   }
   const rows = (await pool.query<Hist>(`SELECT match_id, team1, team2, score1, score2, to_char(date, 'YYYY-MM-DD') AS date, start_at::text AS start FROM matches_history WHERE status = 'finished' AND date BETWEEN $1::date - 1 AND $1::date + 3 ORDER BY date`, [day])).rows;
-  for (const r of rows) { const o = pairOf(team1, team2, r.team1, r.team2); if (o) return { h: r, flip: o === -1 }; }
+  for (const r of rows) { const o = pairOf(team1, team2, r.team1, r.team2); if (o && !tooEarly(r)) return { h: r, flip: o === -1 }; }
   // just finished: the feed knows the final score before the history has the match
   for (const m of feedMatches()) {
-    if (m.status !== 'finished' || m.score1 == null || m.score2 == null) continue;
+    if (m.status !== 'finished' || m.score1 == null || m.score2 == null || !decidedScore(m.score1, m.score2, m.type)) continue;
+    if (tooEarly({ match_id: m.id, team1: m.team1, team2: m.team2, score1: m.score1, score2: m.score2, date: m.start.slice(0, 10), start: m.start })) continue;
     const o = m.id === matchId ? (pairOf(team1, team2, m.team1, m.team2) || 1) : pairOf(team1, team2, m.team1, m.team2);
     if (o && Math.abs(Date.parse(m.start) - Date.parse(`${day}T12:00:00Z`)) < 4 * 86_400_000) return { h: { match_id: m.id, team1: m.team1, team2: m.team2, score1: m.score1, score2: m.score2, date: m.start.slice(0, 10) }, flip: o === -1 };
   }
@@ -242,7 +247,7 @@ function liveDecided(b: { matchId: string | null; team1: string; team2: string; 
 }
 
 async function betResult(game: string, day: string, b: { matchId: string | null; team1: string; team2: string; market: string; pick: string | null }, postedAt?: string | null): Promise<{ res: Res; score: string; matchId: string } | null> {
-  const f = await findFinished(b.matchId, b.team1, b.team2, day);
+  const f = await findFinished(b.matchId, b.team1, b.team2, day, postedAt);
   if (!f) return liveDecided(b); // still live: settled now only when the score already decides it
   // posted more than 5 h after that meeting began: it was over before the tip — the tip is about another meeting of the pair (a rematch later the same day)
   if (postedAt && f.h.start && Date.parse(postedAt) - Date.parse(f.h.start) > 5 * 3_600_000) return null;
@@ -315,6 +320,11 @@ export async function verifyTips(): Promise<number> {
           settled_by = CASE WHEN settled_by = 'ours' THEN NULL ELSE settled_by END WHERE handle = $1 AND post_id = $2`, [r.handle, r.post_id]);
     }
   }
+  // a result we set from a meeting that began over 5 h before the post (an earlier game of the pair the same day): undone
+  await pool.query(`UPDATE tg_posts p SET our_result = NULL, score = NULL, mismatch = false, result = CASE WHEN p.settled_by = 'ours' THEN NULL ELSE p.result END,
+      settled_by = CASE WHEN p.settled_by = 'ours' THEN NULL ELSE p.settled_by END
+    FROM matches_history h WHERE h.match_id = p.match_id AND p.kind = 'bet' AND p.our_result IS NOT NULL AND p.posted_at > now() - interval '3 days'
+      AND h.start_at IS NOT NULL AND p.posted_at - h.start_at > interval '5 hours'`).catch((e) => console.warn('[tg] early undo:', (e as Error).message));
   const { rows } = await pool.query<{ handle: string; post_id: number; match_id: string | null; market: string; pick: string | null; team1: string; team2: string; game: string | null; day: string; posted: string; result: string | null; legs: Leg[] | null }>(
     `SELECT handle, post_id, match_id, market, pick, team1, team2, game, to_char(posted_at AT TIME ZONE 'Europe/Kyiv', 'YYYY-MM-DD') AS day, posted_at::text AS posted, result, legs FROM tg_posts
       WHERE kind = 'bet' AND our_result IS NULL AND posted_at > now() - interval '120 days' AND (team1 IS NOT NULL OR legs IS NOT NULL) ORDER BY posted_at LIMIT 400`);
