@@ -257,15 +257,13 @@ function writeCache(game: 'cs2' | 'dota2', fresh: TipsGgMatch[]): TipsGgMatch[] 
   // a score found on the tournament page stays while the ticker still shows the match without one
   for (const m of fresh) {
     const o = old.get(m.id);
+    m.scoreAt = !o ? Date.now() : (o.score1 ?? null) !== (m.score1 ?? null) || (o.score2 ?? null) !== (m.score2 ?? null) ? Date.now() : (o.scoreAt ?? Date.now());
     if (noScore(m) && o && !noScore(o)) { m.score1 = o.score1; m.score2 = o.score2; }
     // closed from the tournament page while the ticker still shows it unfinished: it stays closed
     if (o?.status === 'finished' && m.status !== 'finished' && o.score1 != null && o.score2 != null && stuck(m)) { m.status = 'finished'; m.score1 = o.score1; m.score2 = o.score2; }
     if (o?.maps && !m.maps) m.maps = o.maps; // map scores come from the match page, not the ticker
   }
   const data = kept.length ? [...fresh, ...kept].sort((a, b) => Date.parse(a.startDate) - Date.parse(b.startDate)) : fresh;
-  // «finished» with a score that cannot end the series (1:1 in a BO3), started under 8 h ago: still being played as far as we can tell —
-  // shown live with its score until a decided one comes (the ticker or the tournament page), never «Завершено 1:1»
-  for (const m of data) if (m.status === 'finished' && m.score1 != null && m.score2 != null && !decidedScore(m.score1, m.score2, m.type) && Date.parse(m.startDate) > Date.now() - 8 * 3_600_000) m.status = 'live';
   return persist(game, data);
 }
 

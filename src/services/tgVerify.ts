@@ -1,3 +1,4 @@
+import { decidedScore } from './liquipediaFeed';
 /**
  * Our own check of the tips read from Telegram channels: the match is found in our feed / history, the result comes
  * from our scores (series, maps, express legs) — not from the channel's screenshot. Where both exist and differ: a mismatch.
@@ -97,19 +98,20 @@ async function mapWinner(game: string, day: string, t1: string, t2: string, n: n
 }
 
 // ── the finished match of a tip ──
-interface Hist { match_id: string; team1: string; team2: string; score1: number | null; score2: number | null; date: string }
+interface Hist { match_id: string; team1: string; team2: string; score1: number | null; score2: number | null; date: string; start?: string | null }
 async function findFinished(matchId: string | null, team1: string, team2: string, day: string): Promise<{ h: Hist; flip: boolean } | null> {
   if (matchId && !matchId.startsWith('tg:')) {
-    const r = (await pool.query<Hist>(`SELECT match_id, team1, team2, score1, score2, to_char(date, 'YYYY-MM-DD') AS date FROM matches_history WHERE match_id = $1 AND status = 'finished'`, [matchId])).rows[0];
+    const r = (await pool.query<Hist>(`SELECT match_id, team1, team2, score1, score2, to_char(date, 'YYYY-MM-DD') AS date, start_at::text AS start FROM matches_history WHERE match_id = $1 AND status = 'finished'`, [matchId])).rows[0];
     if (r) return { h: r, flip: pairOf(team1, team2, r.team1, r.team2) === -1 };
     // the tip's own match is known and not over yet (live, ahead): no other meeting of the same pair settles it —
     // an earlier Liquid — Yandex 2:0 once settled a live bet on today's match
     const fm = feedMatches().find((x) => x.id === matchId);
     if (fm && fm.status !== 'finished') return null;
-    if (fm?.status === 'finished') return fm.score1 != null && fm.score2 != null ? { h: { match_id: fm.id, team1: fm.team1, team2: fm.team2, score1: fm.score1, score2: fm.score2, date: fm.start.slice(0, 10) }, flip: pairOf(team1, team2, fm.team1, fm.team2) === -1 } : null;
+    // closed by a timeout with a score that cannot end the series (1:0 in a BO3): no result yet
+    if (fm?.status === 'finished') return fm.score1 != null && fm.score2 != null && decidedScore(fm.score1, fm.score2, fm.type) ? { h: { match_id: fm.id, team1: fm.team1, team2: fm.team2, score1: fm.score1, score2: fm.score2, date: fm.start.slice(0, 10), start: fm.start }, flip: pairOf(team1, team2, fm.team1, fm.team2) === -1 } : null;
     if ((await pool.query('SELECT 1 FROM matches_history WHERE match_id = $1', [matchId])).rowCount) return null; // in history, not finished
   }
-  const rows = (await pool.query<Hist>(`SELECT match_id, team1, team2, score1, score2, to_char(date, 'YYYY-MM-DD') AS date FROM matches_history WHERE status = 'finished' AND date BETWEEN $1::date - 1 AND $1::date + 3 ORDER BY date`, [day])).rows;
+  const rows = (await pool.query<Hist>(`SELECT match_id, team1, team2, score1, score2, to_char(date, 'YYYY-MM-DD') AS date, start_at::text AS start FROM matches_history WHERE status = 'finished' AND date BETWEEN $1::date - 1 AND $1::date + 3 ORDER BY date`, [day])).rows;
   for (const r of rows) { const o = pairOf(team1, team2, r.team1, r.team2); if (o) return { h: r, flip: o === -1 }; }
   // just finished: the feed knows the final score before the history has the match
   for (const m of feedMatches()) {
@@ -239,9 +241,11 @@ function liveDecided(b: { matchId: string | null; team1: string; team2: string; 
   return res ? { res, score: `${s1}:${s2}`, matchId: m.id } : null;
 }
 
-async function betResult(game: string, day: string, b: { matchId: string | null; team1: string; team2: string; market: string; pick: string | null }): Promise<{ res: Res; score: string; matchId: string } | null> {
+async function betResult(game: string, day: string, b: { matchId: string | null; team1: string; team2: string; market: string; pick: string | null }, postedAt?: string | null): Promise<{ res: Res; score: string; matchId: string } | null> {
   const f = await findFinished(b.matchId, b.team1, b.team2, day);
   if (!f) return liveDecided(b); // still live: settled now only when the score already decides it
+  // posted more than 5 h after that meeting began: it was over before the tip — the tip is about another meeting of the pair (a rematch later the same day)
+  if (postedAt && f.h.start && Date.parse(postedAt) - Date.parse(f.h.start) > 5 * 3_600_000) return null;
   if (!(f.h.score1 || f.h.score2)) return null;
   if (/^Map \d/.test(b.market)) await loadMapsOnce(game, f.h.match_id, f.h.date, f.flip ? f.h.team2 : f.h.team1, f.flip ? f.h.team1 : f.h.team2);
   const s1 = f.flip ? f.h.score2! : f.h.score1!, s2 = f.flip ? f.h.score1! : f.h.score2!;
@@ -311,8 +315,8 @@ export async function verifyTips(): Promise<number> {
           settled_by = CASE WHEN settled_by = 'ours' THEN NULL ELSE settled_by END WHERE handle = $1 AND post_id = $2`, [r.handle, r.post_id]);
     }
   }
-  const { rows } = await pool.query<{ handle: string; post_id: number; match_id: string | null; market: string; pick: string | null; team1: string; team2: string; game: string | null; day: string; result: string | null; legs: Leg[] | null }>(
-    `SELECT handle, post_id, match_id, market, pick, team1, team2, game, to_char(posted_at AT TIME ZONE 'Europe/Kyiv', 'YYYY-MM-DD') AS day, result, legs FROM tg_posts
+  const { rows } = await pool.query<{ handle: string; post_id: number; match_id: string | null; market: string; pick: string | null; team1: string; team2: string; game: string | null; day: string; posted: string; result: string | null; legs: Leg[] | null }>(
+    `SELECT handle, post_id, match_id, market, pick, team1, team2, game, to_char(posted_at AT TIME ZONE 'Europe/Kyiv', 'YYYY-MM-DD') AS day, posted_at::text AS posted, result, legs FROM tg_posts
       WHERE kind = 'bet' AND our_result IS NULL AND posted_at > now() - interval '120 days' AND (team1 IS NOT NULL OR legs IS NOT NULL) ORDER BY posted_at LIMIT 400`);
   let n = 0;
   for (const r of rows) {
@@ -323,17 +327,17 @@ export async function verifyTips(): Promise<number> {
 /** The last errors of the check (the admin's «Перевірити зараз» shows them). */
 export const verifyErrors: string[] = [];
 
-async function verifyOne(r: { handle: string; post_id: number; match_id: string | null; market: string; pick: string | null; team1: string; team2: string; game: string | null; day: string; result: string | null; legs: Leg[] | null }): Promise<number> {
+async function verifyOne(r: { handle: string; post_id: number; match_id: string | null; market: string; pick: string | null; team1: string; team2: string; game: string | null; day: string; posted?: string; result: string | null; legs: Leg[] | null }): Promise<number> {
   {
     const game = r.game === 'dota2' ? 'dota2' : 'cs2';
     let ours: Res | null = null, score: string | null = null, realId: string | null = null;
     if (r.market === 'Express' && r.legs?.length) {
       const legs = [...r.legs];
-      for (const l of legs) if (!l.result) { const x = await betResult(game, r.day, { matchId: l.matchId ?? null, team1: l.team1, team2: l.team2, market: l.market, pick: l.pick }); if (x) l.result = x.res; }
+      for (const l of legs) if (!l.result) { const x = await betResult(game, r.day, { matchId: l.matchId ?? null, team1: l.team1, team2: l.team2, market: l.market, pick: l.pick }, r.posted); if (x) l.result = x.res; }
       ours = legs.some((l) => l.result === 'Loss') ? 'Loss' : legs.every((l) => l.result === 'Win') ? 'Win' : null;
       await pool.query('UPDATE tg_posts SET legs = $3 WHERE handle = $1 AND post_id = $2', [r.handle, r.post_id, JSON.stringify(legs)]);
     } else if (r.team1 && r.team2) {
-      const x = await betResult(game, r.day, { matchId: r.match_id, team1: r.team1, team2: r.team2, market: r.market, pick: r.pick });
+      const x = await betResult(game, r.day, { matchId: r.match_id, team1: r.team1, team2: r.team2, market: r.market, pick: r.pick }, r.posted);
       if (x) { ours = x.res; score = x.score; realId = x.matchId; }
     }
     if (!ours) return 0;

@@ -4,6 +4,8 @@
  */
 export interface TipsGgMatch {
   id: string;
+  /** ms epoch of the last series-score change seen (Liquipedia merge) — a live series whose score moves recently is really being played */
+  scoreAt?: number;
   date: string;
   link: string;
   type: string; // e.g. "BO2"

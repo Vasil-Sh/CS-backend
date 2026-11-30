@@ -543,9 +543,10 @@ export function createMatchesRouter(cfg: MatchRouterConfig): Hono {
               continue;
             }
 
-            // Format-dependent hard timeout. A series still undecided (1:1 in a BO3, no score yet) runs on a delayed schedule —
-            // a Major's matches start hours late — so it stays live up to 8 h; the source's own close or the result lookup ends it.
-            const limit = scoreDecided ? maxHours : Math.max(maxHours, UNDECIDED_LIVE_H);
+            // Format-dependent hard timeout. An undecided series (1:1 in a BO3) gets up to 8 h only while its score keeps moving
+            // (changed within 90 min — a delayed Major schedule); a score frozen for longer is a stale ticker entry, not a live match.
+            const moving = !scoreDecided && m.scoreAt != null && now - m.scoreAt < 90 * 60_000;
+            const limit = moving ? Math.max(maxHours, UNDECIDED_LIVE_H) : maxHours;
             if (hasStartDate && hoursSinceStart > limit) {
               m.status = 'finished';
             } else if (!hasStartDate && hoursSinceStart > limit * 1.5) {
@@ -557,14 +558,14 @@ export function createMatchesRouter(cfg: MatchRouterConfig): Hono {
         } else if (m.status === 'finished' && m.date >= todayStr) {
           // Reverse safety net: a "finished" match on today that started recently
           // is almost certainly still live (source dropped it between maps).
-          if (!isNaN(startTs) && hoursSinceStart > 0 && hoursSinceStart < Math.max(maxHours, UNDECIDED_LIVE_H)) {
+          if (!isNaN(startTs) && hoursSinceStart > 0 && hoursSinceStart < maxHours) {
             const s1 = m.score1 ?? 0;
             const s2 = m.score2 ?? 0;
             const maxScore = Math.max(s1, s2);
             const isBo5 = /bo5/i.test(matchType);
             const isBo3Plus = /bo[3-9]/i.test(matchType);
             // BO5: max < 3 means not finished; BO3: max < 2; BO1: score=0 suspicious
-            if (isBo5 ? maxScore < 3 : isBo3Plus ? maxScore < 2 : /bo1/i.test(matchType) ? maxScore === 0 : s1 === s2) {
+            if (isBo5 ? maxScore < 3 : isBo3Plus ? maxScore < 2 : maxScore === 0) {
               m.status = 'live';
             }
           }
