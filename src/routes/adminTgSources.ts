@@ -351,7 +351,7 @@ tg.post('/admin/tg-posts/:handle/:postId/reread', requireAuth, requireAdmin, asy
 tg.post('/admin/tg-posts/:handle/:postId', requireAuth, requireAdmin, async (c) => {
   const actor = c.get('user');
   const handle = c.req.param('handle') || '', postId = Number(c.req.param('postId'));
-  const b = await c.req.json().catch(() => null) as { kind?: string; reason?: string | null; matchId?: string; market?: string; side?: 1 | 2; line?: number; over?: boolean; map?: number; odds?: number | null; remember?: boolean; result?: string | null } | null;
+  const b = await c.req.json().catch(() => null) as { kind?: string; reason?: string | null; matchId?: string; market?: string; side?: 1 | 2; line?: number; over?: boolean; map?: number; odds?: number | null; remember?: boolean; result?: string | null; stake?: number | null; currency?: string | null } | null;
   if (!b || !postId) return c.json({ error: 'Invalid body' }, 400);
   if (b.kind === 'other') {
     // the admin's status for a post that is not a tip: info, a repeat, a poll, a results summary
@@ -389,11 +389,34 @@ tg.post('/admin/tg-posts/:handle/:postId', requireAuth, requireAdmin, async (c) 
     [handle, postId, m.game, m.id, m.team1, m.team2, market, pick, odds, actor.username, ['Win', 'Loss', 'Void', 'pending'].includes(String(b.result)) ? 'set' : 'auto', ['Win', 'Loss', 'Void'].includes(String(b.result)) ? String(b.result) : null]);
   await learnFromFix(handle, postId, { kind: 'bet', game: m.game, team1: m.team1, team2: m.team2, market, pick: pick || null, odds }, actor.username).catch(() => {});
   if (b.remember && mk === 'Match Winner') await pool.query(`UPDATE tg_channels SET rules = rules || jsonb_build_object('oddsOnly', $2::text) WHERE handle = $1`, [handle, b.side === 2 ? 'p2' : 'p1']);
+  // the sum the admin typed (the slip's «Сумма»): kept with the channel's currency unless one is given
+  if (b.stake !== undefined) {
+    const st = b.stake != null && Number(b.stake) > 0 ? Math.round(Number(b.stake) * 100) / 100 : null;
+    const cur = b.currency ? String(b.currency).toUpperCase().slice(0, 8) : null;
+    await pool.query(`UPDATE tg_posts SET stake = $3, currency = CASE WHEN $3::numeric IS NULL THEN currency ELSE COALESCE($4, (SELECT ch.profile->>'currency' FROM tg_channels ch WHERE ch.handle = $1), currency) END,
+        payout = CASE WHEN $3::numeric IS NULL THEN payout WHEN odds IS NOT NULL THEN round($3::numeric * odds, 2) ELSE payout END WHERE handle = $1 AND post_id = $2`, [handle, postId, st, cur]);
+  }
   // a tip with a slip whose money was never read: OCR reads it now, so it is in «Квитки зі ставками»
   await fillSortedMoney(handle, postId).catch(() => 0);
   void settleTgTips().catch(() => {});
   audit(actor, 'POST', `/admin/tg-posts/${handle}/${postId}`, { kind: 'bet', match: `${m.team1} — ${m.team2}`, market, pick, odds, remember: !!b.remember });
   return c.json({ ok: true });
+});
+
+/** POST /api/admin/tg-posts/:handle/:postId/extra — one more bet from the same post (two bets on one screenshot):
+ *  a row of its own (post id × 1000 + n, part_of = the post) that the admin then fills like any tip. */
+tg.post('/admin/tg-posts/:handle/:postId/extra', requireAuth, requireAdmin, async (c) => {
+  const actor = c.get('user'), handle = c.req.param('handle') || '', postId = Number(c.req.param('postId'));
+  const main = (await pool.query<{ posted_at: Date; text: string; photos: string[] | null; ocr: string | null }>('SELECT posted_at, text, photos, ocr FROM tg_posts WHERE handle = $1 AND post_id = $2', [handle, postId])).rows[0];
+  if (!main || postId >= 1e6) return c.json({ error: 'Пост не знайдено' }, 404);
+  const n = Number((await pool.query<{ n: string }>('SELECT count(*) AS n FROM tg_posts WHERE handle = $1 AND part_of = $2', [handle, postId])).rows[0]?.n || 0) + 1;
+  if (n > 9) return c.json({ error: 'Забагато ставок в одному пості' }, 400);
+  const id = postId * 1000 + n;
+  await pool.query(`INSERT INTO tg_posts(handle, post_id, posted_at, text, kind, reason, photos, ocr, part_of, read_by, fixed_by)
+    VALUES ($1, $2, $3, $4, 'unknown', 'Додано вручну — оберіть матч і ставку', $5, $6, $7, 'admin', NULL) ON CONFLICT (handle, post_id) DO NOTHING`,
+    [handle, id, main.posted_at, `Ще одна ставка з поста №${postId}`, main.photos ?? [], main.ocr, postId]);
+  audit(actor, 'POST', `/admin/tg-posts/${handle}/${postId}/extra`, { id });
+  return c.json({ ok: true, postId: id });
 });
 
 /** POST /api/admin/tg-sources/golden — every reader reads again the posts the admin sorted (≈6 s a request): who reads right. */
