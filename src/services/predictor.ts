@@ -5,6 +5,7 @@ import { pool } from '../db/client';
 import type { TipsGgMatch } from './matchTypes';
 import { aliasResolver } from './matchFeed';
 import { lookupDota2LocalLogoRank, lookupLocalLogoRank } from './logoStore';
+import { bestDecision, bestOf, cleanRisk, marketsOf, sureness, stakePct, tipMarketKey, type Market, type Prices, type Risk } from './predictorMarkets';
 
 export type Game = 'cs2' | 'dota2';
 export type Source = 'market' | 'elo' | 'rank' | 'pm' | 'tg';
@@ -155,6 +156,49 @@ async function currentWeights() {
   return weights;
 }
 
+// ── the admin's risk limits (app_settings «predictor_risk») ──
+let riskCache: { at: number; r: Risk } | null = null;
+export async function getRisk(): Promise<Risk> {
+  if (riskCache && Date.now() - riskCache.at < 60_000) return riskCache.r;
+  const v = (await pool.query<{ value: string }>(`SELECT value FROM app_settings WHERE key = 'predictor_risk'`).catch(() => ({ rows: [] as { value: string }[] }))).rows[0]?.value;
+  let raw: Partial<Risk> | null = null; try { raw = v ? JSON.parse(v) : null; } catch { /* a broken value → the defaults */ }
+  riskCache = { at: Date.now(), r: cleanRisk(raw) };
+  return riskCache.r;
+}
+export async function setRisk(x: Partial<Risk>): Promise<Risk> {
+  const r = cleanRisk({ ...(await getRisk()), ...x });
+  await pool.query(`INSERT INTO app_settings(key, value) VALUES('predictor_risk', $1) ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, [JSON.stringify(r)]);
+  riskCache = { at: Date.now(), r };
+  lastSnap.cs2 = 0; lastSnap.dota2 = 0; // the verdicts follow the new limits at the next snapshot
+  return r;
+}
+
+/** The Telegram channels' prices for the matches' other bets (handicaps, totals, map 1): the median of their tips' odds (last 3 days). */
+async function tgPrices(game: Game, ms: TipsGgMatch[]): Promise<Map<string, Prices>> {
+  const out = new Map<string, Prices>();
+  if (!ms.length) return out;
+  const rows = (await pool.query<{ match_id: string; market: string; pick: string | null; odds: string }>(
+    `SELECT match_id, market, pick, odds FROM tg_posts WHERE kind = 'bet' AND odds IS NOT NULL AND odds > 1 AND match_id = ANY($1) AND posted_at > now() - interval '3 days'`,
+    [ms.map((m) => m.id)]).catch(() => ({ rows: [] as { match_id: string; market: string; pick: string | null; odds: string }[] }))).rows;
+  if (!rows.length) return out;
+  const resolve = await aliasResolver(game), same = (a: string, b: string) => !!a && !!b && resolve(a) === resolve(b);
+  const byKey = new Map<string, number[]>();
+  for (const r of rows) {
+    const m = ms.find((x) => x.id === r.match_id);
+    const k = m && tipMarketKey(r.market, r.pick || '', m.nameTeam1, m.nameTeam2, same);
+    if (!k) continue;
+    byKey.set(`${r.match_id}|${k}`, [...(byKey.get(`${r.match_id}|${k}`) || []), Number(r.odds)]);
+  }
+  for (const [mk, xs] of byKey) {
+    const [id, k] = mk.split('|');
+    const v = [...xs].sort((a, b) => a - b), med = v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;
+    const p = out.get(id) || {};
+    p[k] = { c: Math.round(med * 100) / 100, src: `Telegram · ${v.length}` };
+    out.set(id, p);
+  }
+  return out;
+}
+
 const rankOf = (game: Game, name: string): number | null => { try { return (game === 'dota2' ? lookupDota2LocalLogoRank : lookupLocalLogoRank)(name) ?? null; } catch { return null; } };
 
 /** The feed's upcoming matches (≤ 48 h ahead): each one's chance and verdict saved — the last before the start, the first kept. Every 10 min. */
@@ -163,7 +207,7 @@ export async function snapshotPredictions(game: Game, list: TipsGgMatch[]): Prom
   lastSnap[game] = Date.now();
   const ahead = list.filter((m) => m.status === 'upcoming' && Date.parse(m.startDate) > Date.now() && Date.parse(m.startDate) < Date.now() + 48 * 3_600_000);
   if (!ahead.length) return 0;
-  const { book, key } = await eloBook(), { w } = await currentWeights();
+  const { book, key } = await eloBook(), { w } = await currentWeights(), risk = await getRisk(), tgp = await tgPrices(game, ahead);
   let n = 0;
   for (const m of ahead) {
     const a = key(game, m.nameTeam1), b = key(game, m.nameTeam2);
@@ -174,27 +218,79 @@ export async function snapshotPredictions(game: Game, list: TipsGgMatch[]): Prom
       coeff1: m.coeff1, coeff2: m.coeff2, open1: m.openCoeff1, open2: m.openCoeff2,
       pm1: m.pmCoeff1, pm2: m.pmCoeff2, az1: m.azCoeff1, az2: m.azCoeff2, tg1: m.tgCoeff1, tg2: m.tgCoeff2, tgChannels: m.tgChannels, type: m.type, tier: m.tier,
     }, w);
+    // every bet on the match, the best one under the admin's limits; how sure; the stake
+    const prices: Prices = { ...(tgp.get(m.id) || {}) };
+    if (r.price) { prices.win1 = { c: r.price.c1, src: r.price.src }; prices.win2 = { c: r.price.c2, src: r.price.src }; }
+    const ms = marketsOf(r.p1, m.type, m.nameTeam1, m.nameTeam2, prices);
+    const minGames = Math.min(book.games.get(a) || 0, book.games.get(b) || 0), bo1 = bestOf(m.type) === 1;
+    const sure = sureness([r.market, r.elo, r.rank, r.pm, r.tg].filter((v): v is number => v != null), r.rank != null ? Math.max(minGames, 8) : minGames, bo1);
+    const opens: Record<string, number | null | undefined> = { win1: m.openCoeff1, win2: m.openCoeff2 };
+    const dec = bestDecision(ms, {
+      conf: sure.conf, bo1, lowTier: m.tier === 'C' || m.tier === 'D', hard: r.flags.includes('мало історії') || r.flags.includes('джерела розходяться'), risk,
+      // the price on our side went up 8 %+ since it opened: the market is moving away from us
+      movedAgainst: (x: Market) => { const o = opens[x.key]; return !!(o && x.c && x.c > o * 1.08); },
+    });
+    const best = dec?.market ?? null, verdict = dec?.verdict ?? r.verdict;
+    const stake = best && best.c && (verdict === 'value' || verdict === 'safe') ? stakePct(best.p, best.c, risk) : null;
+    const flags = [...new Set([...r.flags, ...(dec?.why || [])])];
     await pool.query(
-      `INSERT INTO predictions (match_id, game, team1, team2, start_at, match_type, tier, tournament, p1, first_p1, elo_p1, market_p1, pm_p1, tg_p1, coeff1, coeff2, verdict, side, edge, flags, rank_p1, price_src)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+      `INSERT INTO predictions (match_id, game, team1, team2, start_at, match_type, tier, tournament, p1, first_p1, elo_p1, market_p1, pm_p1, tg_p1, coeff1, coeff2, verdict, side, edge, flags, rank_p1, price_src,
+         markets, best, conf, p_range, stake_pct, open1, open2, tip_key, tip_label, tip_verdict, tip_coeff, tip_p, tip_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$14,$15,$27::varchar,$28,$29,$30,$31,CASE WHEN $27::varchar IS NULL THEN NULL ELSE now() END)
        ON CONFLICT (match_id) DO UPDATE SET team1 = EXCLUDED.team1, team2 = EXCLUDED.team2, start_at = EXCLUDED.start_at, match_type = EXCLUDED.match_type, tier = EXCLUDED.tier,
          p1 = EXCLUDED.p1, elo_p1 = EXCLUDED.elo_p1, rank_p1 = EXCLUDED.rank_p1, price_src = EXCLUDED.price_src, market_p1 = EXCLUDED.market_p1, pm_p1 = EXCLUDED.pm_p1, tg_p1 = EXCLUDED.tg_p1, coeff1 = EXCLUDED.coeff1, coeff2 = EXCLUDED.coeff2,
-         verdict = EXCLUDED.verdict, side = EXCLUDED.side, edge = EXCLUDED.edge, flags = EXCLUDED.flags, updated_at = now()
+         verdict = EXCLUDED.verdict, side = EXCLUDED.side, edge = EXCLUDED.edge, flags = EXCLUDED.flags, updated_at = now(),
+         markets = EXCLUDED.markets, best = EXCLUDED.best, conf = EXCLUDED.conf, p_range = EXCLUDED.p_range, stake_pct = EXCLUDED.stake_pct,
+         open1 = COALESCE(predictions.open1, EXCLUDED.open1), open2 = COALESCE(predictions.open2, EXCLUDED.open2),
+         -- the first recommendation is kept (its price is what CLV compares with the last one before the start)
+         tip_key = COALESCE(predictions.tip_key, EXCLUDED.tip_key), tip_label = COALESCE(predictions.tip_label, EXCLUDED.tip_label), tip_verdict = COALESCE(predictions.tip_verdict, EXCLUDED.tip_verdict),
+         tip_coeff = COALESCE(predictions.tip_coeff, EXCLUDED.tip_coeff), tip_p = COALESCE(predictions.tip_p, EXCLUDED.tip_p), tip_at = COALESCE(predictions.tip_at, EXCLUDED.tip_at),
+         close_coeff = COALESCE((SELECT (x->>'c')::numeric FROM jsonb_array_elements(EXCLUDED.markets) x WHERE x->>'key' = COALESCE(predictions.tip_key, EXCLUDED.tip_key) AND x->>'c' IS NOT NULL LIMIT 1), predictions.close_coeff)
        WHERE predictions.start_at > now() AND predictions.winner IS NULL`,
       [m.id, game, m.nameTeam1, m.nameTeam2, new Date(m.startDate), m.type || null, m.tier ?? null, m.tournament || m.stage || null, r.p1.toFixed(4),
         r.elo?.toFixed(4) ?? null, r.market?.toFixed(4) ?? null, r.pm?.toFixed(4) ?? null, r.tg?.toFixed(4) ?? null,
-        r.price?.c1 ?? null, r.price?.c2 ?? null, r.verdict, r.side, r.edge?.toFixed(4) ?? null, r.flags, r.rank?.toFixed(4) ?? null, r.price?.src ?? null]);
+        r.price?.c1 ?? null, r.price?.c2 ?? null, verdict, best?.pick ?? r.side, (best?.edge ?? r.edge)?.toFixed(4) ?? null, flags, r.rank?.toFixed(4) ?? null, r.price?.src ?? null,
+        JSON.stringify(ms), best ? JSON.stringify(best) : null, sure.conf, sure.range, stake,
+        ...(best?.c && (verdict === 'value' || verdict === 'safe') ? [best.key, best.label, verdict, best.c, best.p.toFixed(4)] : [null, null, null, null, null])]);
     n++;
   }
   return n;
 }
 
+/** Did the bet win, from the series score (and map 1's winner)? null — cannot tell. */
+export function tipWon(key: string, s1: number | null, s2: number | null, map1: 1 | 2 | null): boolean | null {
+  if (s1 == null || s2 == null || s1 === s2) return null;
+  const w = s1 > s2 ? 1 : 2, maps = s1 + s2;
+  switch (key) {
+    case 'win1': return w === 1;
+    case 'win2': return w === 2;
+    case 'm2-0:1': return s1 >= 2 && s2 === 0;
+    case 'm2-0:2': return s2 >= 2 && s1 === 0;
+    case 'h+1.5:1': return s1 >= 1 || w === 1;
+    case 'h+1.5:2': return s2 >= 1 || w === 2;
+    case 'over2.5': return maps >= 3;
+    case 'under2.5': return maps <= 2;
+    case 'map1:1': return map1 == null ? null : map1 === 1;
+    case 'map1:2': return map1 == null ? null : map1 === 2;
+    default: return null;
+  }
+}
+
 /** The finished matches' winners from the history (the same match id); a match with no result 3 days after its start is dropped. */
 export async function settlePredictions(): Promise<number> {
   const { rowCount } = await pool.query(
-    `UPDATE predictions p SET winner = CASE WHEN h.score1 > h.score2 THEN 1 ELSE 2 END, settled_at = now()
+    `UPDATE predictions p SET winner = CASE WHEN h.score1 > h.score2 THEN 1 ELSE 2 END, score1 = h.score1, score2 = h.score2, settled_at = now()
        FROM matches_history h WHERE h.match_id = p.match_id AND p.winner IS NULL AND h.status = 'finished' AND h.score1 IS NOT NULL AND h.score2 IS NOT NULL AND h.score1 <> h.score2`);
   await pool.query(`DELETE FROM predictions WHERE winner IS NULL AND start_at < now() - interval '3 days'`);
+  // the recommended bet: won or not, from the series score (map 1 — from the history's maps when there are)
+  const open = (await pool.query<{ match_id: string; tip_key: string; score1: number | null; score2: number | null; maps: { score1: number | null; score2: number | null }[] | null }>(
+    `SELECT p.match_id, p.tip_key, p.score1, p.score2, h.maps FROM predictions p LEFT JOIN matches_history h ON h.match_id = p.match_id
+      WHERE p.winner IS NOT NULL AND p.tip_key IS NOT NULL AND p.tip_won IS NULL`).catch(() => ({ rows: [] as never[] }))).rows;
+  for (const r of open) {
+    const m1 = r.maps?.[0], map1 = m1 && m1.score1 != null && m1.score2 != null && m1.score1 !== m1.score2 ? (m1.score1 > m1.score2 ? 1 : 2) : null;
+    const won = tipWon(r.tip_key, r.score1, r.score2, map1);
+    if (won != null) await pool.query('UPDATE predictions SET tip_won = $2 WHERE match_id = $1', [r.match_id, won]);
+  }
   return rowCount || 0;
 }
 
@@ -202,15 +298,20 @@ export async function settlePredictions(): Promise<number> {
 const num = (v: unknown) => (v == null ? null : Number(v));
 export async function predictionsReport() {
   await settlePredictions().catch(() => 0);
+  const risk = await getRisk();
   const up = (await pool.query(
-    `SELECT match_id, game, team1, team2, start_at, match_type, tier, tournament, p1, first_p1, elo_p1, rank_p1, price_src, market_p1, pm_p1, tg_p1, coeff1, coeff2, verdict, side, edge, flags
-       FROM predictions WHERE start_at > now() - interval '3 hours' AND winner IS NULL ORDER BY start_at LIMIT 200`)).rows;
-  const done = (await pool.query<{ verdict: string; side: number | null; p1: string; market_p1: string | null; coeff1: string | null; coeff2: string | null; winner: number }>(
-    `SELECT verdict, side, p1, market_p1, coeff1, coeff2, winner FROM predictions WHERE winner IS NOT NULL ORDER BY start_at DESC LIMIT 5000`)).rows;
+    `SELECT match_id, game, team1, team2, start_at, match_type, tier, tournament, p1, first_p1, elo_p1, rank_p1, price_src, market_p1, pm_p1, tg_p1, coeff1, coeff2, verdict, side, edge, flags,
+            markets, best, conf, p_range, stake_pct, open1, open2, tip_key, tip_coeff, close_coeff
+       FROM predictions WHERE start_at > now() - interval '3 hours' AND winner IS NULL ORDER BY start_at LIMIT 300`)).rows;
+  const done = (await pool.query<{ match_id: string; team1: string; team2: string; start_at: Date; verdict: string; side: number | null; p1: string; market_p1: string | null; coeff1: string | null; coeff2: string | null; winner: number;
+    tip_key: string | null; tip_label: string | null; tip_verdict: string | null; tip_coeff: string | null; close_coeff: string | null; tip_won: boolean | null }>(
+    `SELECT match_id, team1, team2, start_at, verdict, side, p1, market_p1, coeff1, coeff2, winner, tip_key, tip_label, tip_verdict, tip_coeff, close_coeff, tip_won
+       FROM predictions WHERE winner IS NOT NULL ORDER BY start_at DESC LIMIT 5000`)).rows;
   // calibration: the favourite's chance in buckets — how often the favourite won
   const buckets = [[0.5, 0.6], [0.6, 0.7], [0.7, 0.8], [0.8, 0.9], [0.9, 1.01]].map(([lo, hi]) => ({ lo, hi, n: 0, said: 0, won: 0 }));
   let brier = 0, brierM = 0, nM = 0;
-  const byV: Record<string, { n: number; won: number; staked: number; profit: number }> = {};
+  const byV: Record<string, { n: number; won: number; profit: number }> = {};
+  const clv = { n: 0, better: 0, sum: 0 }, misses = { unlucky: 0, wrong: 0 };
   for (const r of done) {
     const p1 = Number(r.p1), fav = p1 >= 0.5 ? 1 : 2, pf = Math.max(p1, 1 - p1);
     const b = buckets.find((x) => pf >= x.lo && pf < x.hi);
@@ -218,25 +319,82 @@ export async function predictionsReport() {
     const y = r.winner === 1 ? 1 : 0;
     brier += (p1 - y) ** 2;
     if (r.market_p1 != null) { brierM += (Number(r.market_p1) - y) ** 2; nM++; }
-    if ((r.verdict === 'value' || r.verdict === 'safe') && r.side) {
-      const c = Number(r.side === 1 ? r.coeff1 : r.coeff2);
-      const v = (byV[r.verdict] ||= { n: 0, won: 0, staked: 0, profit: 0 });
-      v.n++; v.staked++;
-      if (r.winner === r.side) { v.won++; v.profit += c - 1; } else v.profit -= 1;
+    // the recommended bet (the first «Вигідний» / «Надійний» and its price): ROI, CLV, the misses
+    if (r.tip_key && r.tip_coeff && r.tip_won != null && r.tip_verdict) {
+      const c = Number(r.tip_coeff), v = (byV[r.tip_verdict] ||= { n: 0, won: 0, profit: 0 });
+      v.n++; if (r.tip_won) { v.won++; v.profit += c - 1; } else v.profit -= 1;
+      if (r.close_coeff) {
+        const d = c / Number(r.close_coeff) - 1;
+        clv.n++; clv.sum += d; if (d > 0) clv.better++;
+        if (!r.tip_won) { if (d >= 0) misses.unlucky++; else misses.wrong++; }
+      }
     }
   }
+  // «ставок на день»: the best N «Вигідний» of each day by the edge; the rest are skipped as over the limit
+  const dayOf = (d: Date) => new Date(d).toLocaleDateString('en-CA', { timeZone: 'Europe/Kyiv' });
+  const keep = new Set<string>();
+  const byDay = new Map<string, typeof up>();
+  for (const r of up) if (r.verdict === 'value') byDay.set(dayOf(r.start_at), [...(byDay.get(dayOf(r.start_at)) || []), r]);
+  for (const list of byDay.values()) list.sort((a, b) => Number(b.edge) - Number(a.edge)).slice(0, risk.perDay).forEach((r) => keep.add(r.match_id));
+  const last = done.filter((r) => r.tip_key && r.tip_won != null).slice(0, 10).map((r) => ({
+    matchId: r.match_id, team1: r.team1, team2: r.team2, start: r.start_at, label: r.tip_label, verdict: r.tip_verdict, coeff: num(r.tip_coeff), close: num(r.close_coeff), won: r.tip_won,
+  }));
   const w = await currentWeights();
   return {
-    upcoming: up.map((r) => ({
-      matchId: r.match_id, game: r.game, team1: r.team1, team2: r.team2, start: r.start_at, type: r.match_type, tier: r.tier, tournament: r.tournament,
-      p1: num(r.p1), firstP1: num(r.first_p1), elo: num(r.elo_p1), rank: num(r.rank_p1), priceSrc: r.price_src, market: num(r.market_p1), pm: num(r.pm_p1), tg: num(r.tg_p1),
-      coeff1: num(r.coeff1), coeff2: num(r.coeff2), verdict: r.verdict, side: r.side, edge: num(r.edge), flags: r.flags || [],
-    })),
+    upcoming: up.map((r) => {
+      const over = r.verdict === 'value' && !keep.has(r.match_id);
+      return {
+        matchId: r.match_id, game: r.game, team1: r.team1, team2: r.team2, start: r.start_at, type: r.match_type, tier: r.tier, tournament: r.tournament,
+        p1: num(r.p1), firstP1: num(r.first_p1), elo: num(r.elo_p1), rank: num(r.rank_p1), priceSrc: r.price_src, market: num(r.market_p1), pm: num(r.pm_p1), tg: num(r.tg_p1),
+        coeff1: num(r.coeff1), coeff2: num(r.coeff2), open1: num(r.open1), open2: num(r.open2), verdict: over ? 'skip' : r.verdict, side: r.side, edge: num(r.edge),
+        flags: [...(r.flags || []), ...(over ? ['поза лімітом дня'] : [])],
+        markets: (r.markets || []) as Market[], best: (r.best || null) as Market | null, conf: r.conf, range: num(r.p_range), stakePct: num(r.stake_pct),
+        stake: r.stake_pct != null ? Math.round((risk.bank * Number(r.stake_pct)) / 100) : null, tipCoeff: num(r.tip_coeff), closeCoeff: num(r.close_coeff),
+      };
+    }),
     settled: done.length,
     brier: done.length ? Math.round((brier / done.length) * 1000) / 1000 : null,
     brierMarket: nM ? Math.round((brierM / nM) * 1000) / 1000 : null,
     calibration: buckets.map((b) => ({ from: Math.round(b.lo * 100), to: Math.min(100, Math.round(b.hi * 100)), n: b.n, said: b.n ? Math.round((b.said / b.n) * 100) : null, won: b.n ? Math.round((b.won / b.n) * 100) : null })),
-    byVerdict: Object.fromEntries(Object.entries(byV).map(([k, v]) => [k, { n: v.n, won: v.won, winrate: v.n ? Math.round((v.won / v.n) * 100) : null, roi: v.staked ? Math.round((v.profit / v.staked) * 100) : null }])),
+    byVerdict: Object.fromEntries(Object.entries(byV).map(([k, v]) => [k, { n: v.n, won: v.won, winrate: v.n ? Math.round((v.won / v.n) * 100) : null, roi: v.n ? Math.round((v.profit / v.n) * 100) : null }])),
+    clv: clv.n ? { n: clv.n, better: Math.round((clv.better / clv.n) * 100), avg: Math.round((clv.sum / clv.n) * 1000) / 10 } : null,
+    misses, last, risk,
     weights: w.w, learned: w.learned,
+  };
+}
+
+/** One match for the sheet: the row, how its teams did on each map (the history's maps, 90 days), who played the day before. */
+export async function predictionDetail(id: string) {
+  const r = (await pool.query(`SELECT * FROM predictions WHERE match_id = $1`, [id])).rows[0];
+  if (!r) return null;
+  const game = r.game as Game, resolve = await aliasResolver(game), k1 = resolve(r.team1), k2 = resolve(r.team2);
+  const hist = (await pool.query<{ team1: string; team2: string; score1: number; score2: number; start_at: Date | null; date: string; maps: { map: string; score1: number | null; score2: number | null }[] | null }>(
+    `SELECT team1, team2, score1, score2, start_at, date::text, maps FROM matches_history WHERE game = $1 AND status = 'finished' AND date > CURRENT_DATE - 90 AND score1 IS NOT NULL`, [game]).catch(() => ({ rows: [] as never[] }))).rows;
+  const maps = new Map<string, { a: [number, number]; b: [number, number] }>();
+  const form: Record<string, ('W' | 'L')[]> = { a: [], b: [] };
+  const lastAt: Record<string, number> = {};
+  for (const h of [...hist].sort((x, y) => Date.parse(String(y.start_at || y.date)) - Date.parse(String(x.start_at || x.date)))) {
+    const s1 = resolve(h.team1), s2 = resolve(h.team2);
+    for (const [who, key] of [['a', k1], ['b', k2]] as const) {
+      const side = s1 === key ? 1 : s2 === key ? 2 : 0;
+      if (!side) continue;
+      const at = Date.parse(String(h.start_at || h.date));
+      if (!lastAt[who]) lastAt[who] = at;
+      if (form[who].length < 5 && h.score1 !== h.score2) form[who].push((side === 1) === (h.score1 > h.score2) ? 'W' : 'L');
+      for (const mp of h.maps || []) {
+        if (!mp.map || mp.score1 == null || mp.score2 == null || mp.score1 === mp.score2) continue;
+        const e = maps.get(mp.map) || { a: [0, 0], b: [0, 0] }, won = (side === 1) === (mp.score1 > mp.score2);
+        e[who][1]++; if (won) e[who][0]++;
+        maps.set(mp.map, e);
+      }
+    }
+  }
+  const start = Date.parse(String(r.start_at));
+  return {
+    matchId: r.match_id,
+    maps: [...maps.entries()].map(([map, e]) => ({ map, a: e.a[1] ? Math.round((e.a[0] / e.a[1]) * 100) : null, aN: e.a[1], b: e.b[1] ? Math.round((e.b[0] / e.b[1]) * 100) : null, bN: e.b[1] })).sort((x, y) => (y.aN + y.bN) - (x.aN + x.bN)).slice(0, 9),
+    form,
+    // played within a day before the start
+    tired: { a: !!lastAt.a && start - lastAt.a < 24 * 3_600_000 && start > lastAt.a, b: !!lastAt.b && start - lastAt.b < 24 * 3_600_000 && start > lastAt.b },
   };
 }

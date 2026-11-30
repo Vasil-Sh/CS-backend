@@ -66,3 +66,55 @@ describe('learnWeights', () => {
     expect(w.elo).toBeGreaterThan(w.market);
   });
 });
+
+import { bestDecision, cleanRisk, mapChance, marketsOf, seriesChance, stakePct, sureness, tipMarketKey } from './predictorMarkets';
+import { tipWon } from './predictor';
+
+describe('markets', () => {
+  it('series ↔ map chance (BO3)', () => {
+    expect(seriesChance(0.5, 3)).toBeCloseTo(0.5);
+    expect(seriesChance(0.6, 3)).toBeCloseTo(0.648, 3);
+    expect(mapChance(0.648, 3)).toBeCloseTo(0.6, 2);
+    expect(mapChance(0.7, 1)).toBeCloseTo(0.7);
+  });
+  it('every BO3 market adds up', () => {
+    const ms = marketsOf(0.56, 'BO3', 'NAVI', 'G2', { win1: { c: 2.1, src: 'book' }, 'h+1.5:2': { c: 1.38, src: 'tg' } });
+    const g = (k: string) => ms.find((m) => m.key === k)!;
+    expect(g('win1').p + g('win2').p).toBeCloseTo(1, 2);
+    expect(g('over2.5').p + g('under2.5').p).toBeCloseTo(1, 2);
+    expect(g('m2-0:1').p + g('h+1.5:2').p).toBeCloseTo(1, 2);
+    expect(g('win1').edge).toBeCloseTo(0.56 * 2.1 - 1, 2);
+    expect(g('h+1.5:2').c).toBe(1.38);
+    expect(marketsOf(0.6, 'BO1', 'A', 'B', {}).map((m) => m.key)).toEqual(['win1', 'win2']);
+  });
+  it('the Telegram tips map onto the markets', () => {
+    const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+    expect(tipMarketKey('Handicap +1.5', 'g2', 'NAVI', 'G2', same)).toBe('h+1.5:2');
+    expect(tipMarketKey('Total Maps Under 2.5', '', 'NAVI', 'G2', same)).toBe('under2.5');
+    expect(tipMarketKey('Map 2 Winner', 'NAVI', 'NAVI', 'G2', same)).toBeNull();
+  });
+  it('the best decision: the biggest edge; a handicap can beat the win', () => {
+    const ms = marketsOf(0.47, 'BO3', 'Spirit', 'Tundra', { win1: { c: 2.0, src: 'b' }, win2: { c: 1.8, src: 'b' }, 'h+1.5:1': { c: 1.55, src: 'tg' } });
+    const d = bestDecision(ms, { conf: 4, bo1: false, lowTier: false, hard: false, movedAgainst: () => false, risk: cleanRisk({}) })!;
+    expect(d.verdict).toBe('value'); expect(d.market.key).toBe('h+1.5:1');
+    const low = bestDecision(ms, { conf: 2, bo1: false, lowTier: false, hard: false, movedAgainst: () => false, risk: cleanRisk({}) })!;
+    expect(low.verdict).toBe('skip'); expect(low.why[0]).toMatch(/довіра/);
+    expect(bestDecision(marketsOf(0.5, 'BO3', 'A', 'B', {}), { conf: 5, bo1: false, lowTier: false, hard: false, movedAgainst: () => false, risk: cleanRisk({}) })!.verdict).toBe('none');
+  });
+  it('stake: a quarter of Kelly, capped', () => {
+    expect(stakePct(0.56, 2.1, cleanRisk({}))).toBeCloseTo(3, 1); // full Kelly ≈ 16 % → ¼ = 4 % → the 3 % cap
+    expect(stakePct(0.4, 2.0, cleanRisk({}))).toBe(0);
+    expect(stakePct(0.55, 2.0, cleanRisk({ maxPct: 10 }))).toBeCloseTo(2.5, 1);
+  });
+  it('sureness: more sources that agree → narrower, more trust', () => {
+    const a = sureness([0.55, 0.56, 0.57, 0.55], 30, false), b = sureness([0.6], 2, true);
+    expect(a.range).toBeLessThan(b.range); expect(a.conf).toBeGreaterThan(b.conf);
+  });
+  it('the recommended bet settled from the series score', () => {
+    expect(tipWon('h+1.5:2', 2, 1, null)).toBe(true);
+    expect(tipWon('m2-0:1', 2, 1, null)).toBe(false);
+    expect(tipWon('under2.5', 0, 2, null)).toBe(true);
+    expect(tipWon('map1:1', 2, 1, null)).toBeNull();
+    expect(tipWon('map1:1', 2, 1, 1)).toBe(true);
+  });
+});
