@@ -340,7 +340,6 @@ export function fixtureTier(f: RawFixture): Tier | null {
   const h = tierHints.find((x) => Math.abs(x.t - t) < 6 * H && ((x.a === a && x.b === b) || (x.a === b && x.b === a)));
   return h ? h.tier : null;
 }
-const TOP: Tier[] = ['S', 'A', 'B'];
 
 /** Tournaments worth odds now: fixtures starting within the next 36 h. Tier-1/2 (S/A/B) first, busiest first among
  *  them; tier-3/4 (C/D) never; a tournament we can't place only when the tier-1/2 ones fill less than one call (5). */
