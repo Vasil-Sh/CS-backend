@@ -232,7 +232,16 @@ function readCache(game: 'cs2' | 'dota2'): Cached | null {
   } catch { /* corrupt — refetch */ }
   return null;
 }
-const noScore = (m: TipsGgMatch) => m.status === 'finished' && (m.score1 == null || m.score2 == null);
+/** A series score that ends the match: BO3 needs 2 maps won, BO2 ends at 2 maps played; type unknown — any score but a tie. */
+export function decidedScore(s1: number | null | undefined, s2: number | null | undefined, type?: string | null): boolean {
+  if (s1 == null || s2 == null) return false;
+  const n = Number(String(type || '').replace(/\D/g, '')) || 0;
+  if (n === 2) return s1 + s2 >= 2;
+  if (n) return Math.max(s1, s2) >= Math.ceil(n / 2);
+  return s1 !== s2;
+}
+/** Finished without a score — or with one that cannot end the series (1:1 in a BO3, a live score left over): its result is looked up. */
+const noScore = (m: TipsGgMatch) => m.status === 'finished' && !decidedScore(m.score1, m.score2, m.type);
 /** Never marked finished by the ticker, 6 h after its start. */
 const stuck = (m: TipsGgMatch) => m.status !== 'finished' && Date.parse(m.startDate) < Date.now() - 6 * 3_600_000;
 /** Maps to win the series: BO1 → 1, BO3 → 2, BO5 → 3. */
@@ -254,6 +263,9 @@ function writeCache(game: 'cs2' | 'dota2', fresh: TipsGgMatch[]): TipsGgMatch[] 
     if (o?.maps && !m.maps) m.maps = o.maps; // map scores come from the match page, not the ticker
   }
   const data = kept.length ? [...fresh, ...kept].sort((a, b) => Date.parse(a.startDate) - Date.parse(b.startDate)) : fresh;
+  // «finished» with a score that cannot end the series (1:1 in a BO3), started under 8 h ago: still being played as far as we can tell —
+  // shown live with its score until a decided one comes (the ticker or the tournament page), never «Завершено 1:1»
+  for (const m of data) if (m.status === 'finished' && m.score1 != null && m.score2 != null && !decidedScore(m.score1, m.score2, m.type) && Date.parse(m.startDate) > Date.now() - 8 * 3_600_000) m.status = 'live';
   return persist(game, data);
 }
 
@@ -416,7 +428,7 @@ async function backfillScores(game: 'cs2' | 'dota2'): Promise<void> {
       const r = results.find((x) => (tk(x.team1) === a && tk(x.team2) === b) || (tk(x.team1) === b && tk(x.team2) === a));
       if (!r) continue;
       // a stuck match is closed only by a decided series on Liquipedia's page (BO3: 2 maps won), never by a partial score
-      if (stuck(m) && Math.max(r.score1, r.score2) < winsNeeded(m.type)) continue;
+      if ((stuck(m) || noScore(m)) && !decidedScore(r.score1, r.score2, m.type)) continue;
       const same = tk(r.team1) === a;
       m.score1 = same ? r.score1 : r.score2;
       m.score2 = same ? r.score2 : r.score1;

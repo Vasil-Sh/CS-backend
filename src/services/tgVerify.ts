@@ -10,7 +10,7 @@ import { normalizeTeam } from '../utils/matchUtils';
 import { shortFor } from '../utils/teamAbbrev';
 
 type Res = 'Win' | 'Loss';
-export interface FeedMatch { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; status: string; score1: number | null; score2: number | null; maps?: { score1: number | null; score2: number | null }[]; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null }
+export interface FeedMatch { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; status: string; score1: number | null; score2: number | null; maps?: { score1: number | null; score2: number | null }[]; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null; type?: string | null }
 
 /** Today's / tomorrow's / live matches of our feed (the caches the matches screen reads). */
 /** Not finished 12 h after its start: the feed lost it — not «live» any more (its result comes from the history). */
@@ -21,8 +21,8 @@ export function feedMatches(): FeedMatch[] {
     const f = join(process.cwd(), '.cache', `${game}_matches.json`);
     try {
       if (!existsSync(f)) continue;
-      const data = JSON.parse(readFileSync(f, 'utf8')).data as { id: string; nameTeam1: string; nameTeam2: string; startDate?: string | null; date: string; status?: string; score1?: number | null; score2?: number | null; maps?: FeedMatch['maps']; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null }[];
-      for (const m of data || []) if (m?.id && m.nameTeam1 && m.nameTeam2) out.push({ id: String(m.id), game, team1: m.nameTeam1, team2: m.nameTeam2, start: m.startDate || `${m.date}T12:00:00Z`, status: stale(m) ? 'stale' : m.status || 'upcoming', score1: m.score1 ?? null, score2: m.score2 ?? null, maps: m.maps, coeff1: m.coeff1 ?? null, coeff2: m.coeff2 ?? null, matchPage: m.matchPage ?? null, tournamentPage: m.tournamentPage ?? null });
+      const data = JSON.parse(readFileSync(f, 'utf8')).data as { id: string; nameTeam1: string; nameTeam2: string; startDate?: string | null; date: string; status?: string; score1?: number | null; score2?: number | null; maps?: FeedMatch['maps']; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null; type?: string | null }[];
+      for (const m of data || []) if (m?.id && m.nameTeam1 && m.nameTeam2) out.push({ id: String(m.id), game, team1: m.nameTeam1, team2: m.nameTeam2, start: m.startDate || `${m.date}T12:00:00Z`, status: stale(m) ? 'stale' : m.status || 'upcoming', score1: m.score1 ?? null, score2: m.score2 ?? null, maps: m.maps, coeff1: m.coeff1 ?? null, coeff2: m.coeff2 ?? null, matchPage: m.matchPage ?? null, tournamentPage: m.tournamentPage ?? null, type: m.type ?? null });
     } catch { /* skipped */ }
   }
   return out;
@@ -198,6 +198,29 @@ export function mapDoneLive(maps: { score1: number | null; score2: number | null
   if (noOT && Math.max(a, c) > 13) return 'Loss';
   return (a > c ? 1 : 2) === pick ? 'Win' : 'Loss';
 }
+/** A series handicap already decided by a live score: «+1.5» has won once the team took a map in a BO3 (it cannot lose by 2 any more),
+ *  «−1.5» has lost once the other team took one. `mine`/`opp` — maps won so far; the format must be known. */
+export function handicapLive(line: number, mine: number, opp: number, type: string | null | undefined): Res | null {
+  const bo = Number(String(type || '').replace(/\D/g, '')) || 0;
+  if (bo < 3 || bo % 2 === 0) return null;
+  const need = Math.ceil(bo / 2);
+  if (mine >= need || opp >= need) return null; // over: the finished result decides
+  const worst = mine - need, best = need - opp;
+  if (worst + line > 0) return 'Win';
+  if (best + line < 0) return 'Loss';
+  return null;
+}
+/** A map already played in a live CS2 series (the series score counts it): its rounds settle the map's handicap and total. */
+export function mapRoundsLive(maps: { score1: number | null; score2: number | null }[] | undefined, n: number, played: number, flip: boolean, market: string, pickSide: 1 | 2 | null): Res | null {
+  const mp = maps?.[n - 1];
+  if (played < n || !mp || mp.score1 == null || mp.score2 == null || mp.score1 === mp.score2) return null;
+  const a = flip ? mp.score2 : mp.score1, c = flip ? mp.score1 : mp.score2;
+  const mt = /^Map \d Total (Over|Under) ([\d.]+)$/.exec(market), mh = /^Map \d Handicap ([+-][\d.]+)$/.exec(market);
+  if (mt) { const t = a + c, line = Number(mt[2]); return t === line ? null : (mt[1] === 'Over' ? t > line : t < line) ? 'Win' : 'Loss'; }
+  if (mh && pickSide) { const v = (pickSide === 1 ? a - c : c - a) + Number(mh[1]); return v === 0 ? null : v > 0 ? 'Win' : 'Loss'; }
+  return null;
+}
+
 /** The tip's own match is live and its score already decides the market (in the tip's team order). */
 function liveDecided(b: { matchId: string | null; team1: string; team2: string; market: string; pick?: string | null }): { res: Res; score: string; matchId: string } | null {
   const m = b.matchId ? feedMatches().find((x) => x.id === b.matchId) : undefined;
@@ -207,7 +230,12 @@ function liveDecided(b: { matchId: string | null; team1: string; team2: string; 
   let res = decidedByLive(b.market, s1, s2);
   // a map already played (the series score counts it): its winner from the live round scores — CS2 only
   const mw = /^Map (\d) Winner( \(no OT\))?$/.exec(b.market);
-  if (!res && mw && m.game === 'cs2' && b.pick) res = mapDoneLive(m.maps, Number(mw[1]), (s1 ?? 0) + (s2 ?? 0), o === -1, !!mw[2], sameName(b.pick, b.team1) ? 1 : sameName(b.pick, b.team2) ? 2 : null);
+  const side = b.pick ? (sameName(b.pick, b.team1) ? 1 : sameName(b.pick, b.team2) ? 2 : null) : null;
+  if (!res && mw && m.game === 'cs2' && b.pick) res = mapDoneLive(m.maps, Number(mw[1]), (s1 ?? 0) + (s2 ?? 0), o === -1, !!mw[2], side);
+  const mr = /^Map (\d) (Total|Handicap) /.exec(b.market);
+  if (!res && mr && m.game === 'cs2') res = mapRoundsLive(m.maps, Number(mr[1]), (s1 ?? 0) + (s2 ?? 0), o === -1, b.market, side);
+  const hc = /^Handicap ([+-]\d+\.5)$/.exec(b.market);
+  if (!res && hc && side) res = handicapLive(Number(hc[1]), side === 1 ? s1! : s2!, side === 1 ? s2! : s1!, m.type);
   return res ? { res, score: `${s1}:${s2}`, matchId: m.id } : null;
 }
 

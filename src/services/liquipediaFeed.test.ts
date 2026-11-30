@@ -134,3 +134,16 @@ describe('parseSchedule (tournament page)', () => {
     expect(list[0]).toMatchObject({ status: 'finished', score1: 2, score2: 0 });
   });
 });
+
+describe('a score that ends the series', () => {
+  it('BO3 needs 2 maps, BO2 ends at 2 played, unknown format — anything but a tie', async () => {
+    const { decidedScore } = await import('./liquipediaFeed');
+    expect(decidedScore(1, 1, 'BO3')).toBe(false);
+    expect(decidedScore(2, 1, 'BO3')).toBe(true);
+    expect(decidedScore(1, 0, 'BO3')).toBe(false);
+    expect(decidedScore(1, 0, 'BO1')).toBe(true);
+    expect(decidedScore(1, 1, 'BO2')).toBe(true);
+    expect(decidedScore(1, 1, null)).toBe(false);
+    expect(decidedScore(null, null, 'BO3')).toBe(false);
+  });
+});

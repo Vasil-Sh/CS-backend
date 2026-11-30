@@ -46,3 +46,24 @@ describe('a map already played in a live series', () => {
     expect(mapDoneLive(maps, 2, 2, true, false, 1)).toBe('Loss'); // the feed lists the teams the other way round
   });
 });
+
+describe('live: series handicap and a played map\'s rounds', () => {
+  it('BO3 at 1:1: «+1.5» has won, «−1.5» has lost; 1:0 decides «−1.5» for the other side only; BO unknown decides nothing', async () => {
+    const { handicapLive } = await import('./tgVerify');
+    expect(handicapLive(1.5, 1, 1, 'BO3')).toBe('Win');
+    expect(handicapLive(-1.5, 1, 1, 'BO3')).toBe('Loss');
+    expect(handicapLive(1.5, 1, 0, 'BO3')).toBe('Win');
+    expect(handicapLive(-1.5, 0, 1, 'BO3')).toBe('Loss');
+    expect(handicapLive(-1.5, 1, 0, 'BO3')).toBeNull();
+    expect(handicapLive(1.5, 1, 1, null)).toBeNull();
+    expect(handicapLive(1.5, 1, 1, 'BO5')).toBeNull();
+  });
+  it('map 2 played 13:9: «PV +3.5 на карті 2» settles by rounds; the total too', async () => {
+    const { mapRoundsLive } = await import('./tgVerify');
+    const maps = [{ score1: 7, score2: 13 }, { score1: 13, score2: 9 }];
+    expect(mapRoundsLive(maps, 2, 2, false, 'Map 2 Handicap +3.5', 2)).toBe('Loss'); // −4 + 3.5
+    expect(mapRoundsLive(maps, 2, 2, false, 'Map 2 Handicap +4.5', 2)).toBe('Win');
+    expect(mapRoundsLive(maps, 2, 2, false, 'Map 2 Total Over 21.5', null)).toBe('Win');
+    expect(mapRoundsLive(maps, 3, 2, false, 'Map 3 Total Over 21.5', null)).toBeNull();
+  });
+});
