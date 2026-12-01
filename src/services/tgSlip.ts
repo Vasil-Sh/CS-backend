@@ -22,6 +22,15 @@ function betLine(text: string): { map: number | null; kind: 'win' | 'hcp' | 'tot
     const odds = (() => { const m = new RegExp(`${ODD}\\s*$`).exec(tail); return m ? Number(m[1].replace(',', '.')) : null; })();
     const body = tail.replace(new RegExp(`\\s*${ODD}\\s*$`), '');
     let m: RegExpExecArray | null;
+    // BetBoom / bet history: the team first — «B8 - Победа на карте #2», «Liquid - Фора по картам +1.5 (BO3)»,
+    // «Natus Vincere - Фора по раундам -2.5 на карте #3», «FlyQuest - Победа в матче»
+    if ((m = /^(.{2,40}?)\s+[-–—]\s+(победа|перемога|фора)(.*)$/i.exec(l))) {
+      const team = m[1].trim(), what = `${m[2]}${m[3]}`.toLowerCase(), o = (() => { const x = new RegExp(`${ODD}\\s*$`).exec(what); return x ? Number(x[1].replace(',', '.')) : null; })();
+      const mn = /на\s+карт[еіу]\s*#?\s*([1-5])/.exec(what), n = mn ? Number(mn[1]) : null;
+      const ln = /(?:по\s+(?:картам|раундам)|по\s+карт\S*)?\s*\(?([+\-−–]?\s?\d+[.,]5)\)?/.exec(what.replace(/#\s*\d|bo\d/gi, ''));
+      if (/^(победа|перемога)/.test(what)) return { map: n, kind: 'win', rest: team, odds: o };
+      if (/^фора/.test(what) && ln) return { map: /раунд/.test(what) ? n : null, kind: 'hcp', rest: team, line: Number(ln[1].replace(/[−–]/, '-').replace(/\s/g, '').replace(',', '.')), odds: o };
+    }
     // Fonbet / 1xBet / Pari shorthand: «Ф1(-1.5)», «Фора 2 (+1.5)», «ТБ(2.5)», «ТМ 2.5», «П1»
     if ((m = /^(?:ф|фора)\s*([12])\s*\(?\s*([+\-−–]?\s?\d+[.,]5)\s*\)?/i.exec(body))) return { map, kind: 'hcp', rest: `П${m[1]}`, line: Number(m[2].replace(/[−–]/, '-').replace(/\s/g, '').replace(',', '.')), odds };
     if ((m = /^т\s*([бм])\s*\(?\s*(\d+[.,]5)\s*\)?/i.exec(body))) return { map, kind: 'total', rest: '', over: /б/i.test(m[1]), line: Number(m[2].replace(',', '.')), odds };
@@ -67,12 +76,33 @@ export function slipBet(ocr: string, postedAt: string, cands: TgCandidate[]): Ex
   return { kind: 'bet', match, market: `Handicap ${b.line > 0 ? '+' : ''}${b.line}`, pick, odds };
 }
 
+/** The bookmaker's id of the bet printed on the slip («ID ставки: 2739506036443500835», «ID 423148907», «Купон № 12345678»):
+ *  the same id posted again is the same bet; another id is another bet. */
+export function slipIdOf(text: string): string | null {
+  const m = /(?:id\s*ставки|id\s*купона|номер\s*(?:ставки|купона)|купон\s*№|ставка\s*№|bet\s*id|ticket\s*id|(?<![\p{L}])id)\s*[:#№]?\s*(\d{6,20})(?!\d)/iu.exec(text || '');
+  return m ? m[1] : null;
+}
+
+/** One bet over two markets («Победитель & первая половина», «Карта 2 + тотал»): we do not settle those yet. */
+export function comboOf(text: string): string | null {
+  const t = (text || '').toLowerCase();
+  if (/(победитель|переможець|winner|п[12])\s*(?:&|\+|и|і|and)\s*(?:перв\S*\s+половин|first\s+half|тотал|total|фора)/i.test(t)) return 'Комбінована ставка (переможець + ще умова)';
+  if (/(перв\S*|друг\S*|втор\S*)\s+половин\S*|first half|second half|пистолетн|pistol/i.test(t)) return 'Ставка на половину карти чи пістолетний раунд';
+  return null;
+}
+
 /** The bookmaker a slip comes from, by its marks in the OCR / AI text (logo text, its own words). */
 const BOOKS: [string, RegExp][] = [
   ['1win', /(?<![\da-z])1\s?win(?![a-z])|продать за \d/i], ['BC.Game', /bc\.?\s?game/i], ['1xBet', /1\s?x\s?bet|1хбет/i], ['Fonbet', /fon\s?bet|фонбет/i],
   ['Pari', /(?<![\p{L}])(pari|пари)(?:\.ru)?(?![\p{L}])(?!vision)/iu], ['Winline', /winline|винлайн/i], ['Melbet', /melbet|мелбет/i], ['GGBet', /gg\.?bet/i],
-  ['BetBoom', /betboom|бетбум/i], ['Leon', /(?<![\p{L}])leon(?:bets)?(?![\p{L}])|леон(?![\p{L}])/iu], ['Stake', /stake\.com/i], ['Parimatch', /parimatch|париматч/i], ['Favbet', /favbet|фавбет/i], ['Bet365', /bet\s?365/i],
+  ['BetBoom', /betboom|бетбум/i], ['Roobet', /roobet/i], ['Rainbet', /rainbet/i], ['Leon', /(?<![\p{L}])leon(?:bets)?(?![\p{L}])|леон(?![\p{L}])/iu], ['Stake', /stake\.com/i], ['Parimatch', /parimatch|париматч/i], ['Favbet', /favbet|фавбет/i], ['Bet365', /bet\s?365/i],
 ];
+/** One name per bookmaker («BC.GAME», «Bc.Game» → «BC.Game»; «BETBOOM» → «BetBoom»): what the reader wrote, or as it was. */
+export function bookName(s: string | null | undefined): string | null {
+  const t = (s || '').trim();
+  if (!t) return null;
+  return bookmakerOf(t) ?? t.slice(0, 30);
+}
 export function bookmakerOf(text: string): string | null {
   for (const [name, re] of BOOKS) if (re.test(text || '')) return name;
   return null;

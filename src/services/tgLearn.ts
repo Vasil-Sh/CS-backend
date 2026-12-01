@@ -24,12 +24,20 @@ export function marketToAi(market: string | null, pick: string | null, odds: num
   return r;
 }
 
-/** Up to 3 posts of the channel the admin sorted or confirmed in «Перевірити 10» (the reader's mistakes first, then the fixes): a short «caption → the right answer» list for the prompt. */
+/** Up to 6 posts the admin sorted or confirmed in «Перевірити 10» (the reader's mistakes first, then the fixes, newest first): the channel's own,
+ *  then — when it has few — other channels' fixes on slips of the bookmakers it posts: a short «caption → the right answer» list for the prompt. */
 export async function channelExamples(handle: string): Promise<string> {
-  const { rows } = await pool.query<{ text: string; photos: string[] | null; kind: string; reason: string | null; team1: string | null; team2: string | null; market: string | null; pick: string | null; odds: string | null; ai_wrong: boolean; ai_raw: AiTip | null }>(
-    `SELECT text, photos, kind, reason, team1, team2, market, pick, odds, ai_wrong, ai_raw FROM tg_posts
-      WHERE handle = $1 AND (fixed_by IS NOT NULL OR read_wrong IS FALSE) AND kind <> 'unknown' AND coalesce(text, '') <> ''
-      ORDER BY ai_wrong DESC, (fixed_by IS NOT NULL) DESC, posted_at DESC LIMIT 3`, [handle]).catch(() => ({ rows: [] }));
+  type Row = { text: string; photos: string[] | null; kind: string; reason: string | null; team1: string | null; team2: string | null; market: string | null; pick: string | null; odds: string | null; ai_wrong: boolean; ai_raw: AiTip | null };
+  const cols = 'text, photos, kind, reason, team1, team2, market, pick, odds, ai_wrong, ai_raw';
+  const own = await pool.query<Row>(
+    `SELECT ${cols} FROM tg_posts
+      WHERE handle = $1 AND (fixed_by IS NOT NULL OR read_wrong IS FALSE) AND kind <> 'unknown' AND coalesce(text, '') <> '' AND posted_at > now() - interval '60 days'
+      ORDER BY ai_wrong DESC, (fixed_by IS NOT NULL) DESC, posted_at DESC LIMIT 6`, [handle]).catch(() => ({ rows: [] as Row[] }));
+  const more = own.rows.length >= 4 ? { rows: [] as Row[] } : await pool.query<Row>(
+    `SELECT ${cols} FROM tg_posts p WHERE p.handle <> $1 AND p.ai_wrong AND p.fixed_by IS NOT NULL AND p.kind = 'bet' AND coalesce(p.text, '') <> '' AND p.posted_at > now() - interval '30 days'
+       AND p.bookmaker IN (SELECT o.bookmaker FROM tg_posts o WHERE o.handle = $1 AND o.bookmaker IS NOT NULL GROUP BY o.bookmaker ORDER BY count(*) DESC LIMIT 2)
+      ORDER BY p.posted_at DESC LIMIT $2`, [handle, 6 - own.rows.length]).catch(() => ({ rows: [] as Row[] }));
+  const rows = [...own.rows, ...more.rows];
   if (!rows.length) return '';
   const lines = rows.map((r) => {
     const right = r.kind === 'bet'
@@ -40,7 +48,7 @@ export async function channelExamples(handle: string): Promise<string> {
   });
   return `Earlier posts of this channel, checked by a person — answer the same way for posts like these:\n${lines.join('\n')}`;
 }
-const slim = (t: AiTip) => Object.fromEntries(Object.entries(t).filter(([k, v]) => v != null && !['legs', 'report', 'status', 'stake', 'currency', 'payout', 'bookmaker', 'by', 'byId', 'doubt'].includes(k)));
+const slim = (t: AiTip) => Object.fromEntries(Object.entries(t).filter(([k, v]) => v != null && !['legs', 'report', 'status', 'stake', 'currency', 'payout', 'bookmaker', 'betId', 'by', 'byId', 'doubt'].includes(k)));
 
 const BETTY = /ставк|ставлю|ставим|став[иі]м|беру|берем|бер[уеё]м|(?<!\p{L})п[12](?!\p{L})|(?<!\p{L})кф|коэф|кэф|коеф|экспресс|експрес|фора|тотал|ординар|прогноз|побед|перемог|виграє|выигра|(?<!\p{L})карт[аеуыі](?!\p{L})|\bbet|odds|\bvs\.?\b|против|проти|@\s*\d|\bwin\b|\bmap\b|\bcs2?\b|dota|дота|(?<!\p{L})кс(?!\p{L})/iu;
 const ODDS = /(^|[^\d])[1-9]\d?[.,]\d{1,3}(?![\d%])/;
@@ -125,8 +133,35 @@ export type Golden = { at: string; posts: number; readers: GoldenReader[] };
 export const goldenRun: { running: boolean; done: number; total: number } = { running: false, done: 0, total: 0 };
 
 export async function lastGolden(): Promise<Golden | null> {
-  const r = (await pool.query<{ value: string }>(`SELECT value FROM app_settings WHERE key = 'tg_golden'`).catch(() => ({ rows: [] }))).rows[0];
-  try { return r ? JSON.parse(r.value) as Golden : null; } catch { return null; }
+  const r = (await pool.query<{ key: string; value: string }>(`SELECT key, value FROM app_settings WHERE key IN ('tg_golden', 'tg_golden_rules')`).catch(() => ({ rows: [] }))).rows;
+  const parse = <T>(k: string): T | null => { const x = r.find((y) => y.key === k); try { return x ? JSON.parse(x.value) as T : null; } catch { return null; } };
+  const g = parse<Golden>('tg_golden'), rules = parse<GoldenReader & { at: string }>('tg_golden_rules');
+  if (!g && !rules) return null;
+  // our own rules (matching the reader's answer to a match, market and side — no request) run after every start and daily: shown as one more «reader»
+  const base: Golden = g ?? { at: rules!.at, posts: rules!.total, readers: [] };
+  return rules ? { ...base, readers: [...base.readers.filter((x) => x.id !== 'rules'), rules] } : base;
+}
+
+/** Our rules on the reader's right answers: the posts the admin sorted where the reader was right (or confirmed in «Перевірити 10»),
+ *  the saved answer matched again to a match, market and side — so a change of ours that breaks the matching shows at once. No requests. */
+export async function runRulesGolden(read: (post: { text: string; at: string; ai: AiTip }) => TgParsed): Promise<GoldenReader & { at: string }> {
+  const { rows } = await pool.query<{ handle: string; post_id: number; posted_at: string; text: string | null; kind: string; team1: string | null; team2: string | null; market: string | null; pick: string | null; ai_raw: AiTip }>(
+    `SELECT handle, post_id, posted_at::text, text, kind, team1, team2, market, pick, ai_raw FROM tg_posts
+      WHERE ai_raw IS NOT NULL AND NOT ai_wrong AND (fixed_by IS NOT NULL OR read_wrong IS FALSE) AND kind IN ('bet', 'other') AND part_of IS NULL
+        AND posted_at > now() - interval '60 days' ORDER BY posted_at DESC LIMIT 300`);
+  const out: GoldenReader & { at: string } = { id: 'rules', label: 'Наші правила (без ШІ)', ok: 0, total: 0, skipped: 0, misses: [], at: new Date().toISOString() };
+  for (const r of rows) {
+    if (!r.ai_raw?.isTip !== (r.kind !== 'bet')) { out.skipped++; continue; } // the reader itself was wrong here: not ours to check
+    let p: TgParsed;
+    try { p = read({ text: r.text || '', at: new Date(r.posted_at).toISOString(), ai: r.ai_raw }); } catch { out.skipped++; continue; }
+    out.total++;
+    const ok = r.kind !== 'bet' ? p.kind !== 'bet'
+      : p.kind === 'bet' && p.market === r.market && (!r.pick || same(p.pick, r.pick)) && (same(p.match.team1, r.team1) || same(p.match.team1, r.team2)) && (same(p.match.team2, r.team2) || same(p.match.team2, r.team1));
+    if (ok) out.ok++;
+    else if (out.misses.length < 5) out.misses.push(`@${r.handle}/${r.post_id}: ${p.kind === 'bet' ? `${p.market} · ${p.pick || '—'} (${p.match.team1} — ${p.match.team2})` : p.kind === 'unknown' ? p.reason : 'не прогноз'} — а треба ${r.kind === 'bet' ? `${r.market} · ${r.pick || '—'} (${r.team1} — ${r.team2})` : 'не прогноз'}`);
+  }
+  await pool.query(`INSERT INTO app_settings(key, value) VALUES('tg_golden_rules', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [JSON.stringify(out)]).catch(() => {});
+  return out;
 }
 
 /** Up to `n` posts the admin sorted or confirmed × every reader with a key: right / wrong, saved for the admin. Runs ≈6 s a request. */

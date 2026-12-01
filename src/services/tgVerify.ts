@@ -9,6 +9,7 @@ import { pool } from '../db/client';
 import { resultFor } from './betHints';
 import { normalizeTeam } from '../utils/matchUtils';
 import { shortFor } from '../utils/teamAbbrev';
+import { ownMark } from './tgPostParser';
 
 type Res = 'Win' | 'Loss';
 export interface FeedMatch { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; status: string; score1: number | null; score2: number | null; maps?: { score1: number | null; score2: number | null }[]; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null; type?: string | null }
@@ -279,14 +280,14 @@ async function betResult(game: string, day: string, b: { matchId: string | null;
 /** One tip posted twice (a share card and the bookmaker's slip, a repost): the same team at the same odds within two days.
  *  The later post becomes «Результат» (its slip shows the result) or «Повтор»; a result it shows goes to the first one. */
 export async function dedupeTips(): Promise<number> {
-  const { rows } = await pool.query<{ handle: string; post_id: number; posted_at: string; pick: string | null; odds: string | null; slip: string | null; result: string | null; stake: string | null; currency: string | null; payout: string | null; team1: string | null; team2: string | null; match_id: string | null; market: string | null }>(
-    `SELECT handle, post_id, posted_at, pick, odds, slip, result, stake, currency, payout, team1, team2, match_id, market FROM tg_posts
+  const { rows } = await pool.query<{ handle: string; post_id: number; posted_at: string; pick: string | null; odds: string | null; slip: string | null; result: string | null; stake: string | null; currency: string | null; payout: string | null; team1: string | null; team2: string | null; match_id: string | null; market: string | null; slip_id: string | null }>(
+    `SELECT handle, post_id, posted_at, pick, odds, slip, result, stake, currency, payout, team1, team2, match_id, market, slip_id FROM tg_posts
       WHERE kind = 'bet' AND fixed_by IS NULL AND pick IS NOT NULL AND pick <> '' AND odds IS NOT NULL AND posted_at > now() - interval '120 days' ORDER BY handle, post_id`);
   let n = 0;
   const kept: typeof rows = [];
   for (const r of rows) {
     const sameMatch = (k: typeof r) => !!k.team1 && !!k.team2 && !!r.team1 && !!r.team2 && pairOf(k.team1, k.team2, r.team1, r.team2) !== 0;
-    const first = kept.find((k) => k.handle === r.handle && Math.abs(Number(k.odds) - Number(r.odds)) < 0.015
+    const first = kept.find((k) => k.handle === r.handle && (k.slip_id && r.slip_id ? k.slip_id === r.slip_id : true) && Math.abs(Number(k.odds) - Number(r.odds)) < 0.015
       // the same pick — or the same match and market (a slip read with the other team picked, as on a small bookmaker screenshot)
       && (sameName(k.pick!, r.pick!) || (sameMatch(k) && k.market === r.market))
       && Date.parse(r.posted_at) - Date.parse(k.posted_at) < 2 * 86_400_000
@@ -332,12 +333,40 @@ export async function verifyTips(): Promise<number> {
   for (const r of rows) {
     try { n += await verifyOne(r); } catch (e) { verifyErrors.push(`${r.handle}/${r.post_id}: ${(e as Error).message}`); if (verifyErrors.length > 20) verifyErrors.shift(); }
   }
+  await learnMarks().catch((e) => console.warn('[tg] learn marks:', (e as Error).message));
   // a channel that marks only its won tips (✔️): a tip still unmarked 10 h after the post, with no result of ours, lost
   await pool.query(`UPDATE tg_posts p SET result = 'Loss', settled_by = 'mark' FROM tg_channels c
       WHERE c.handle = p.handle AND c.rules->>'marks' = 'wins' AND p.kind = 'bet' AND p.result IS NULL AND p.fixed_by IS NULL
         AND p.posted_at < now() - interval '10 hours' AND p.posted_at > now() - interval '4 days'`).catch((e) => console.warn('[tg] marks:', (e as Error).message));
   return n;
 }
+/** How a channel marks its tips, learned from its tips we settled ourselves (last 30 days), once an hour:
+ *  ✔️ on most won tips and on almost no lost one → 'wins' (an unmarked tip is lost); ✅ / ❌ on most of both → 'both'.
+ *  A channel the admin set by hand ('none' or a value) is left alone once set. */
+let marksAt = 0;
+export function marksHabit(rows: { mark: 'Win' | 'Loss' | null; ours: 'Win' | 'Loss' }[]): 'wins' | 'both' | null {
+  const won = rows.filter((r) => r.ours === 'Win'), lost = rows.filter((r) => r.ours === 'Loss');
+  if (won.length < 5 || lost.length < 3) return null;
+  const wonMarked = won.filter((r) => r.mark === 'Win').length / won.length;
+  const lostWin = lost.filter((r) => r.mark === 'Win').length / lost.length, lostLoss = lost.filter((r) => r.mark === 'Loss').length / lost.length;
+  if (wonMarked >= 0.7 && lostWin <= 0.1 && lostLoss >= 0.6) return 'both';
+  if (wonMarked >= 0.7 && lostWin <= 0.1 && lostLoss < 0.2) return 'wins';
+  return null;
+}
+async function learnMarks(): Promise<void> {
+  if (Date.now() - marksAt < 3_600_000) return;
+  marksAt = Date.now();
+  const { rows } = await pool.query<{ handle: string; text: string; our_result: 'Win' | 'Loss' }>(
+    `SELECT p.handle, p.text, p.our_result FROM tg_posts p JOIN tg_channels c ON c.handle = p.handle
+      WHERE p.kind = 'bet' AND p.our_result IN ('Win', 'Loss') AND p.posted_at > now() - interval '30 days' AND c.rules->>'marks' IS NULL`);
+  const by = new Map<string, { mark: 'Win' | 'Loss' | null; ours: 'Win' | 'Loss' }[]>();
+  for (const r of rows) (by.get(r.handle) || by.set(r.handle, []).get(r.handle)!).push({ mark: ownMark(r.text), ours: r.our_result });
+  for (const [h, list] of by) {
+    const habit = marksHabit(list);
+    if (habit) await pool.query(`UPDATE tg_channels SET rules = COALESCE(rules, '{}'::jsonb) || jsonb_build_object('marks', $2::text) WHERE handle = $1 AND rules->>'marks' IS NULL`, [h, habit]);
+  }
+}
+
 /** The last errors of the check (the admin's «Перевірити зараз» shows them). */
 export const verifyErrors: string[] = [];
 

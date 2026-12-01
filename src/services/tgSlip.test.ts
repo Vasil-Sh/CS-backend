@@ -40,3 +40,39 @@ describe('a slip OCR of 1win «Фора по картам»', () => {
     expect(slipBet(t, '2026-11-27T11:52:00Z', [{ id: 'm', game: 'cs2', team1: 'M80', team2: '100 Thieves', start: '2026-11-27T12:00:00Z' }])).toMatchObject({ market: 'Handicap +1.5', pick: 'M80', odds: 1.56 });
   });
 });
+
+import { bookName, comboOf, slipIdOf } from './tgSlip';
+describe('the team first (BetBoom, a bet history)', () => {
+  const bb = (line: string) => ['Ставка', 'Natus Vincere vs Team Spirit', line, 'Сумма 7666,00 ₽', 'Выигрыш 11062,00 ₽'].join('\n');
+  it('«TEAM - Победа на карте #2»', () => {
+    const b = slipBet(bb('Natus Vincere - Победа на карте #2 1.44'), at, cands);
+    expect(b && [b.market, b.pick, b.odds]).toEqual(['Map 2 Winner', 'Natus Vincere', 1.44]);
+  });
+  it('«TEAM - Фора по картам +1.5 (BO3)»', () => {
+    const b = slipBet(bb('Team Spirit - Фора по картам +1.5 (BO3) 1.30'), at, cands);
+    expect(b && [b.market, b.pick]).toEqual(['Handicap +1.5', 'Team Spirit']);
+  });
+  it('«TEAM - Фора по раундам -2.5 на карте #3»', () => {
+    const b = slipBet(bb('Natus Vincere - Фора по раундам -2.5 на карте #3 1.90'), at, cands);
+    expect(b && [b.market, b.pick]).toEqual(['Map 3 Handicap -2.5', 'Natus Vincere']);
+  });
+});
+
+describe('the slip id, combos, the bookmaker name', () => {
+  it('reads the id of the bet', () => {
+    expect(slipIdOf('ID ставки: 2739506036443500835 О) BC.GAME')).toBe('2739506036443500835');
+    expect(slipIdOf('30 ноября 2026 г. в 20:39\nID 423148907 ®)')).toBe('423148907');
+    expect(slipIdOf('Купон № 12345678')).toBe('12345678');
+    expect(slipIdOf('Ставка 20000.00 Р')).toBeNull();
+  });
+  it('a bet over two conditions', () => {
+    expect(comboOf('2 карта - победитель & первая половина - 1x2 The MongolZ')).toMatch(/Комбінована/);
+    expect(comboOf('Карта 2. Победитель, NiP 1.52')).toBeNull();
+  });
+  it('one name per bookmaker', () => {
+    expect(bookName('BC.GAME')).toBe('BC.Game');
+    expect(bookName('BETBOOM')).toBe('BetBoom');
+    expect(bookName('Rainbet')).toBe('Rainbet');
+    expect(bookName('Some Book')).toBe('Some Book');
+  });
+});

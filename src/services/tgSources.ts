@@ -14,9 +14,11 @@ import { closeOcr, ocrImage, slipFromOcr } from './tgOcr';
 import { feedMatches, placedLive, sameName, verifyTips, type FeedMatch, type Leg } from './tgVerify';
 import { recordServerError } from './serverErrors';
 import { abbreviations } from '../utils/teamAbbrev';
-import { aiLine, aiReadBatch, aiReadPost, currencyCode, loadImages, readerReady, type AiRead, type AiTip } from './tgAi';
-import { bookmakerOf, slipBet } from './tgSlip';
-import { channelExamples, countTemplate, marketToAi, fullTip, loadReaderAccuracy, sameTip, surelyNotTip, templateTrusted, type Template } from './tgLearn';
+import { aiLine, aiPickOpponent, aiReadBatch, aiReadPost, currencyCode, loadImages, readerReady, type AiRead, type AiTip, type Img } from './tgAi';
+import { bookmakerOf, bookName, comboOf, slipBet, slipIdOf } from './tgSlip';
+import { getDota2LogoDir, getLocalLogoDir, lookupDota2LocalLogo, lookupLocalLogo } from './logoStore';
+import { normalizeLogoName, readCustomLogo } from './teamLogos';
+import { channelExamples, countTemplate, marketToAi, fullTip, loadReaderAccuracy, runRulesGolden, sameTip, surelyNotTip, templateTrusted, type Template } from './tgLearn';
 import { normalizeTeam } from '../utils/matchUtils';
 import { accountEnabled, fetchPrivatePage, inviteHash, inviteInfo, privateHandle, privateId } from './tgAccount';
 
@@ -216,6 +218,66 @@ export function doubtOf(saved: Extract<TgParsed, { kind: 'bet' }>, cap: TgParsed
   return out.length ? `Записано ${show(saved)}, а ${out.join('; ')}` : null;
 }
 
+/** A team's logo as an image for the reader (an uploaded one, else the local HLTV / Dota 2 store), or null. */
+async function logoImg(game: 'cs2' | 'dota2', name: string): Promise<Img | null> {
+  try {
+    const custom = await readCustomLogo(game, normalizeLogoName(name));
+    if (custom && /png|jpe?g|webp/i.test(custom.mime)) return { mime: custom.mime, b64: custom.data.toString('base64') };
+    const file = game === 'dota2' ? lookupDota2LocalLogo(name) : lookupLocalLogo(name);
+    if (!file || !/\.(png|jpe?g|webp)$/i.test(file)) return null;
+    const path = join(game === 'dota2' ? getDota2LogoDir() : getLocalLogoDir(), file);
+    if (!existsSync(path)) return null;
+    return { mime: /\.png$/i.test(file) ? 'image/png' : /\.webp$/i.test(file) ? 'image/webp' : 'image/jpeg', b64: readFileSync(path).toString('base64') };
+  } catch { return null; }
+}
+
+/** The tip as a parsed bet once its match is known: the reader's answer read against that match. */
+function onMatch(ctx: Ctx, post: PagePost, tip: AiTip, m: TgCandidate): TgParsed | null {
+  const list = ctx.list.some((c) => c.id === m.id) ? ctx.list : [...ctx.list, m];
+  const p = parseTgPost(aiLine({ ...tip, isTip: true, team1: m.team1, team2: m.team2 }), post.at, list.filter((c) => c.id === m.id), ctx.ch.rules || {});
+  return p.kind === 'bet' && p.match.id === m.id ? roundsMarket(p, tip) : null;
+}
+
+/** The slip names one team, the other is only its logo: our matches of that team around the post, the reader picks the logo on the slip. */
+async function opponentByLogo(ctx: Ctx, post: PagePost, parsed: TgParsed, tip: AiTip | null): Promise<TgParsed | null> {
+  if (!tip?.isTip || !post.photos.length) return null;
+  const at = Date.parse(post.at);
+  const named = [tip.pick, tip.team1, tip.team2].filter((x): x is string => !!x && x.length >= 2);
+  const mine = (c: TgCandidate) => named.find((n) => sameName(n, c.team1) || sameName(n, c.team2));
+  const near = ctx.list.filter((c) => {
+    const st = Date.parse(c.start);
+    return !!mine(c) && Number.isFinite(st) && st >= at - 5 * 3_600_000 && st <= at + 18 * 3_600_000 && !(c.done && st < at - 2.5 * 3_600_000);
+  });
+  if (near.length < 2 || near.length > 6) return null;
+  const team = mine(near[0])!;
+  const opts: { name: string; logo: Img; c: TgCandidate }[] = [];
+  for (const c of near) {
+    const opp = sameName(team, c.team1) ? c.team2 : c.team1;
+    const logo = await logoImg(c.game, opp);
+    if (logo) opts.push({ name: opp, logo, c });
+  }
+  if (opts.length < 2) return null;
+  const { imgs } = await loadImages(post.photos);
+  const k = await aiPickOpponent(team, imgs.slice(0, 2), opts).catch(() => null);
+  return k ? onMatch(ctx, post, tip, opts[k - 1].c) : null;
+}
+
+/** «Подстрахую ещё», «Последняя на сегодня»: a tip with no match of its own is about the channel's previous tip (≤ 3 h before),
+ *  when the team it names (if any) plays in that match and that match was not over by then. */
+async function fromPrevTip(ctx: Ctx, post: PagePost, parsed: TgParsed, tip: AiTip | null): Promise<TgParsed | null> {
+  if (!tip?.isTip || tip.market === 'express') return null;
+  const prev = (await pool.query<{ match_id: string; game: string | null; team1: string; team2: string }>(
+    `SELECT match_id, game, team1, team2 FROM tg_posts WHERE handle = $1 AND post_id < $2 AND kind = 'bet' AND match_id IS NOT NULL AND match_id NOT LIKE 'tg:express%'
+       AND team1 IS NOT NULL AND team2 IS NOT NULL AND posted_at > $3::timestamptz - interval '3 hours' ORDER BY post_id DESC LIMIT 1`, [ctx.handle, post.id, post.at])).rows[0];
+  if (!prev) return null;
+  const named = [tip.pick, tip.team1, tip.team2].filter((x): x is string => !!x && x.length >= 2);
+  if (named.length && !named.some((n) => sameName(n, prev.team1) || sameName(n, prev.team2))) return null;
+  const c = ctx.list.find((x) => x.id === prev.match_id) ?? { id: prev.match_id, game: prev.game === 'dota2' ? 'dota2' as const : 'cs2' as const, team1: prev.team1, team2: prev.team2, start: post.at };
+  const f = ctx.feed.find((x) => x.id === prev.match_id);
+  if (f?.status === 'finished' && Date.parse(post.at) > Date.parse(f.start) + 4 * 3_600_000) return null;
+  return onMatch(ctx, post, tip, c);
+}
+
 /** Map totals / handicaps in rounds: the match from the parser, the market from the reader's answer. */
 function roundsMarket(parsed: TgParsed, tip: AiTip): TgParsed {
   if (!((tip.market === 'map_total' || tip.market === 'map_handicap') && parsed.kind === 'bet' && tip.line != null)) return parsed;
@@ -292,12 +354,14 @@ async function prereadTexts(ctx: Ctx, posts: PagePost[]): Promise<void> {
 
 const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 /** A channel often posts the same tip twice (a repost, a reply with the same ticket): the later one is «Повтор», so stats count it once. */
-async function repeatOf(handle: string, post: PagePost, p: TgParsed, slip?: Slip | null): Promise<TgParsed> {
-  const prev = await pool.query<{ post_id: number; text: string; kind: string; match_id: string | null; market: string | null; pick: string | null; reason: string | null; odds: string | null }>(
-    `SELECT post_id, text, kind, match_id, market, pick, reason, odds FROM tg_posts WHERE handle = $1 AND post_id < $2 AND posted_at > $3::timestamptz - interval '2 days' AND (reason IS DISTINCT FROM 'Повтор') ORDER BY post_id DESC LIMIT 30`,
+async function repeatOf(handle: string, post: PagePost, p: TgParsed, slip?: Slip | null, slipId?: string | null): Promise<TgParsed> {
+  const prev = await pool.query<{ post_id: number; text: string; kind: string; match_id: string | null; market: string | null; pick: string | null; reason: string | null; odds: string | null; slip_id: string | null }>(
+    `SELECT post_id, text, kind, match_id, market, pick, reason, odds, slip_id FROM tg_posts WHERE handle = $1 AND post_id < $2 AND posted_at > $3::timestamptz - interval '2 days' AND (reason IS DISTINCT FROM 'Повтор') ORDER BY post_id DESC LIMIT 30`,
     [handle, post.id, post.at]);
   const t = norm(post.text);
   const same = prev.rows.find((r) => {
+    // the bookmaker's id of the bet settles it: the same id is the same bet, another id is another bet
+    if (slipId && r.slip_id) return r.kind === 'bet' && r.slip_id === slipId;
     // the same pick on the same match: the same market, or the same odds (one bet shown on a share card and on the bookmaker's slip)
     if (p.kind === 'bet') {
       if (r.kind !== 'bet') return false;
@@ -376,10 +440,17 @@ export async function rereadPost(handle: string, postId: number): Promise<boolea
 }
 
 /** A settled slip without a tip in it: the channel's tip (≤ 3 days before) on the same teams or at the same odds gets its result and money. */
-async function resultSlip(handle: string, post: PagePost, tip: AiTip, slip: Slip, text = ''): Promise<TgParsed | null> {
-  const { rows } = await pool.query<{ post_id: number; team1: string | null; team2: string | null; pick: string | null; odds: string | null }>(
-    `SELECT post_id, team1, team2, pick, odds FROM tg_posts WHERE handle = $1 AND post_id < $2 AND kind = 'bet' AND posted_at > $3::timestamptz - interval '3 days' ORDER BY post_id DESC LIMIT 20`,
+async function resultSlip(handle: string, post: PagePost, tip: AiTip, slip: Slip, text = '', slipId: string | null = null): Promise<TgParsed | null> {
+  const { rows } = await pool.query<{ post_id: number; team1: string | null; team2: string | null; pick: string | null; odds: string | null; stake: string | null; slip_id: string | null }>(
+    `SELECT post_id, team1, team2, pick, odds, stake, slip_id FROM tg_posts WHERE handle = $1 AND post_id < $2 AND kind = 'bet' AND posted_at > $3::timestamptz - interval '3 days' ORDER BY post_id DESC LIMIT 20`,
     [handle, post.id, post.at]);
+  // the bookmaker's id on both slips: exactly that tip (and no other one when the ids differ)
+  const byId = slipId ? rows.find((r) => r.slip_id === slipId) : undefined;
+  if (byId) { await applySlip(handle, byId.post_id, slip, true, true); return { kind: 'other', reason: 'Результат', repeatOf: byId.post_id }; }
+  if (slipId) for (let i = rows.length - 1; i >= 0; i--) if (rows[i].slip_id && rows[i].slip_id !== slipId) rows.splice(i, 1);
+  // the same stake at the same odds (a won slip shows both): that tip
+  const byMoney = slip.stake && tip.odds ? rows.find((r) => r.stake != null && Math.abs(Number(r.stake) - slip.stake!) < 0.01 && r.odds != null && Math.abs(Number(r.odds) - Number(tip.odds)) < 0.011) : undefined;
+  if (byMoney) { await applySlip(handle, byMoney.post_id, slip, true, true); return { kind: 'other', reason: 'Результат', repeatOf: byMoney.post_id }; }
   const names = [tip.team1, tip.team2, tip.pick].filter((x): x is string => !!x);
   const low = text.toLowerCase(), named = (n: string | null) => !!n && n.length >= 3 && low.includes(n.toLowerCase());
   const hit = rows.find((r) => names.some((n) => sameName(n, r.team1 || '') || sameName(n, r.team2 || '')))
@@ -509,6 +580,7 @@ function profileHint(p: Profile): string {
 /** One post: read (AI / OCR), parsed, saved; its tip checked against our feed (live, odds) and its slip applied. */
 async function handlePost(ctx: Ctx, post: PagePost, backfill: boolean): Promise<void> {
   const { handle, ch, list, feed } = ctx;
+  let afterEnd: string | null = null;
   if (post.poll && !post.photos.length) { await savePost(handle, post, '', { kind: 'other', reason: 'Опитування' }, backfill); return; }
   const rd = await readPost(ctx, post);
   const { ocr, full, ai, slip, tip } = rd;
@@ -539,6 +611,16 @@ async function handlePost(ctx: Ctx, post: PagePost, backfill: boolean): Promise<
     const own = parseTgPost(full, post.at, list.filter((m) => m.game === ch.game), ch.rules || {});
     if (own.kind === 'bet') parsed = own;
   }
+  // the slip's own id, and one bet joining two conditions (not settled yet)
+  const ocrAllText = [rd.ocrRaw || '', ...(rd.ocrBy?.values() || [])].join('\n');
+  const digits = (x?: string | null) => (x || '').replace(/\D/g, '');
+  const slipId = (/^\d{6,20}$/.test(digits(tip?.betId)) ? digits(tip?.betId) : null) ?? slipIdOf(ocrAllText) ?? slipIdOf(post.text);
+  const combo = parsed.kind === 'bet' || tip?.isTip ? (tip?.combo?.trim() || comboOf(ocrAllText)) : null;
+  // a tip with no match found: the opponent by its logo, or the match of the channel's previous tip (a series of posts on one match)
+  if (!legs && ((parsed.kind === 'unknown' && /^Матч не знайдено/.test(parsed.reason)) || (parsed.kind === 'other' && !parsed.reason && tip?.isTip)) && (tip?.isTip || slip)) {
+    parsed = (await opponentByLogo(ctx, post, parsed, tip ?? null)) ?? (await fromPrevTip(ctx, post, parsed, tip ?? null)) ?? parsed;
+  }
+  if (combo && parsed.kind === 'bet' && !legs) parsed = { kind: 'unknown', reason: `${combo.slice(0, 80)} — такі ставки поки не рахуємо`, match: parsed.match, odds: parsed.odds };
   // two readers read a slip with money on it differently: the admin decides
   if (tip?.doubt && (parsed.kind === 'bet' || tip.isTip)) parsed = { kind: 'unknown', reason: 'Моделі прочитали квиток по-різному', match: 'match' in parsed ? parsed.match : undefined, odds: 'odds' in parsed ? parsed.odds : undefined };
   // our odds for the pick when the match is in the feed: a tip far above them (≥ 15 %) is marked; 2.5 times off is a misread — the admin looks
@@ -546,7 +628,7 @@ async function handlePost(ctx: Ctx, post: PagePost, backfill: boolean): Promise<
   const ourOdds = fm && parsed.kind === 'bet' && parsed.market === 'Match Winner' && parsed.pick ? (sameName(parsed.pick, fm.team1) ? fm.coeff1 : sameName(parsed.pick, fm.team2) ? fm.coeff2 : null) : null;
   if (parsed.kind === 'bet' && ourOdds && parsed.odds && (parsed.odds > ourOdds * 2.5 || parsed.odds * 2.5 < ourOdds))
     parsed = { kind: 'unknown', reason: `Коефіцієнт ${parsed.odds} не схожий на справжній (у нас ${ourOdds})`, match: parsed.match, odds: parsed.odds };
-  parsed = await repeatOf(handle, post, parsed, slip);
+  parsed = await repeatOf(handle, post, parsed, slip, slipId);
   // a reply to a tip of the channel («✅✅✅», a won slip): the result and the money go to exactly that tip
   let replyMark: 'Win' | 'Loss' | 'Void' | null = null;
   if (post.replyTo && parsed.kind !== 'bet') {
@@ -560,14 +642,23 @@ async function handlePost(ctx: Ctx, post: PagePost, backfill: boolean): Promise<
   const before = backfill && parsed.kind === 'bet' ? (await pool.query<{ text: string | null; edited_at: string | null }>('SELECT text, edited_at FROM tg_posts WHERE handle = $1 AND post_id = $2', [handle, post.id])).rows[0] : undefined;
   const added = before?.edited_at && before.text ? post.text.split('\n').filter((l) => l.trim() && !before.text!.includes(l.trim())).join(' ') : '';
   // a channel that marks its won tips (✔️ on the tip itself): the marks of the post are its result
-  const editMark = (added ? resultMark(added) : null) ?? (parsed.kind === 'bet' && ch.rules?.marks === 'wins' ? ownMark(post.text) : null);
+  const editMark = (added ? resultMark(added) : null) ?? (parsed.kind === 'bet' && (ch.rules?.marks === 'wins' || ch.rules?.marks === 'both') ? ownMark(post.text) : null);
   // a settled slip the reader did not take for a tip («Выиграна · Ординар … 243 USDT»): the result and the money of the tip it belongs to
-  if (parsed.kind === 'other' && !parsed.reason && slip && slip.status !== 'pending') parsed = await resultSlip(handle, post, tip ?? { isTip: false }, slip, full) ?? parsed;
+  if (parsed.kind === 'other' && !parsed.reason && slip && slip.status !== 'pending') parsed = await resultSlip(handle, post, tip ?? { isTip: false }, slip, full, slipId) ?? parsed;
   await savePost(handle, post, ocr, parsed, backfill);
   const raw = tip ? Object.fromEntries(Object.entries(tip).filter(([k]) => !['by', 'byId', 'doubt'].includes(k))) : null;
   await pool.query('UPDATE tg_posts SET ai_raw = $3, ai_by = $4, read_by = $5, img_hash = COALESCE($6, img_hash), ai_wrong = false WHERE handle = $1 AND post_id = $2 AND fixed_by IS NULL',
     [handle, post.id, raw ? JSON.stringify(raw) : null, rd.readBy === 'ai' ? tip?.byId ?? null : null, rd.readBy, rd.hash ?? null]);
   if (tip?.report && parsed.kind === 'other' && parsed.reason === 'Підсумок') await pool.query('UPDATE tg_posts SET claim = $3 WHERE handle = $1 AND post_id = $2', [handle, post.id, JSON.stringify(tip.report)]);
+  await pool.query('UPDATE tg_posts SET slip_id = $3 WHERE handle = $1 AND post_id = $2', [handle, post.id, slipId]).catch(() => {});
+  if (parsed.kind === 'bet') {
+    // posted during the match: the score then; posted (just now) when the match was already over — doubtful
+    const fl = feed.find((x) => x.id === parsed.match.id);
+    const liveScore = fl && fl.status === 'live' && fl.score1 != null && fl.score2 != null && !backfill ? `${fl.score1}:${fl.score2}` : null;
+    if (liveScore) await pool.query('UPDATE tg_posts SET live_score = $3 WHERE handle = $1 AND post_id = $2', [handle, post.id, liveScore]);
+    if (fl?.status === 'finished' && !backfill && Date.now() - Date.parse(post.at) < 15 * 60_000 && Date.parse(post.at) > Date.parse(fl.start) + 30 * 60_000)
+      afterEnd = `Пост вийшов, коли матч уже закінчився${fl.score1 != null ? ` (${fl.score1}:${fl.score2})` : ''}`;
+  }
   if (parsed.kind === 'bet') {
     const high = !!(ourOdds && parsed.odds && parsed.odds > ourOdds * 1.15);
     await pool.query('UPDATE tg_posts SET legs = $3, is_live = $4, our_odds = $5, odds_high = $6, our_result = NULL, mismatch = false, settled_by = NULL WHERE handle = $1 AND post_id = $2 AND fixed_by IS NULL',
@@ -576,7 +667,7 @@ async function handlePost(ctx: Ctx, post: PagePost, backfill: boolean): Promise<
     const mk = parsed.market.replace(/\d+(\.\d+)?/g, 'N').replace(/[+-]/g, '');
     await pool.query(`UPDATE tg_channels SET profile = jsonb_set(jsonb_set(profile, '{markets}', COALESCE(profile->'markets', '{}'::jsonb) || jsonb_build_object($2::text, COALESCE((profile->'markets'->>$2)::int, 0) + 1)),
         '{bookmakers}', COALESCE(profile->'bookmakers', '{}'::jsonb) || CASE WHEN $3::text IS NULL THEN '{}'::jsonb ELSE jsonb_build_object($3::text, COALESCE((profile->'bookmakers'->>$3)::int, 0) + 1) END) WHERE handle = $1`,
-      [handle, mk, tip?.bookmaker ? tip.bookmaker.trim().slice(0, 30) : null]).catch(() => {});
+      [handle, mk, bookName(tip?.bookmaker)]).catch(() => {});
   }
   await noteCandidates(handle, post.text).catch(() => {});
   if (post.replyTo) await pool.query('UPDATE tg_posts SET reply_to = $3 WHERE handle = $1 AND post_id = $2', [handle, post.id, post.replyTo]);
@@ -588,8 +679,8 @@ async function handlePost(ctx: Ctx, post: PagePost, backfill: boolean): Promise<
   if (parsed.kind === 'bet') {
     // what else read this tip: the caption alone, the slip by OCR, the money — a disagreement makes it «Сумнівно» (it shows in the queue)
     const ocrText = rd.ocrRaw || (rd.readBy === 'ocr' || rd.readBy === 'slip' || rd.readBy === 'caption' ? [...(rd.ocrBy?.values() || [])].join('\n') : '');
-    const doubt = doubtOf(parsed, parseTgPost(post.text, post.at, list, ch.rules || {}), ocrText ? slipBet(ocrText, post.at, list) : null, tip ?? null, ocrText ? slipFromOcr(ocrText) : null);
-    const book = (tip?.bookmaker && tip.bookmaker.trim().slice(0, 30)) || bookmakerOf(`${ocrText}\n${post.text}`);
+    const doubt = [doubtOf(parsed, parseTgPost(post.text, post.at, list, ch.rules || {}), ocrText ? slipBet(ocrText, post.at, list) : null, tip ?? null, ocrText ? slipFromOcr(ocrText) : null), afterEnd].filter(Boolean).join('; ') || null;
+    const book = bookName(tip?.bookmaker) || bookmakerOf(`${ocrText}\n${post.text}`);
     await pool.query('UPDATE tg_posts SET doubt = $3, bookmaker = $4 WHERE handle = $1 AND post_id = $2 AND fixed_by IS NULL', [handle, post.id, doubt, book]);
     if (book && !tip?.bookmaker) await pool.query(`UPDATE tg_channels SET profile = jsonb_set(profile, '{bookmakers}', COALESCE(profile->'bookmakers', '{}'::jsonb) || jsonb_build_object($2::text, COALESCE((profile->'bookmakers'->>$2)::int, 0) + 1)) WHERE handle = $1`, [handle, book]).catch(() => {});
   }
@@ -720,6 +811,7 @@ export async function tgCycle(): Promise<void> {
     await settleTgTips().catch(() => {});
     await recordClosingOdds().catch((e) => console.warn('[tg] closing odds:', (e as Error).message));
     await tidyOld().catch(() => {});
+    await checkRules().catch((e) => console.warn('[tg] rules check:', (e as Error).message));
   } finally { running = false; await closeOcr(); }
 }
 
@@ -739,6 +831,19 @@ export async function recordClosingOdds(): Promise<number> {
     n++;
   }
   return n;
+}
+
+/** «Наші правила (без ШІ)»: the reader's right answers matched again with today's candidates — after a start and once a day. */
+let rulesAt = 0;
+export async function checkRules(): Promise<void> {
+  if (Date.now() - rulesAt < 86_400_000) return;
+  rulesAt = Date.now();
+  const cands = await tgCandidates(new Date(Date.now() - 60 * 86_400_000).toISOString());
+  await runRulesGolden(({ at, ai }) => {
+    if (!ai.isTip) return { kind: 'other' };
+    const p = parseTgPost(aiLine(ai), at, cands);
+    return ai.market === 'map_total' || ai.market === 'map_handicap' ? roundsMarket(p, ai) : p;
+  });
 }
 
 /** Once a day: the OCR text and the reader's raw answer of posts older than 60 days dropped (what was read stays: the tip, its result, its money). */

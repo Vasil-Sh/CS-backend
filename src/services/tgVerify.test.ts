@@ -67,3 +67,15 @@ describe('live: series handicap and a played map\'s rounds', () => {
     expect(mapRoundsLive(maps, 3, 2, false, 'Map 3 Total Over 21.5', null)).toBeNull();
   });
 });
+
+import { marksHabit } from './tgVerify';
+describe('how a channel marks its tips', () => {
+  const rows = (wonMarked: number, won: number, lostWin: number, lostLoss: number, lost: number) => [
+    ...Array.from({ length: won }, (_, i) => ({ mark: i < wonMarked ? 'Win' as const : null, ours: 'Win' as const })),
+    ...Array.from({ length: lost }, (_, i) => ({ mark: i < lostWin ? 'Win' as const : i < lostWin + lostLoss ? 'Loss' as const : null, ours: 'Loss' as const })),
+  ];
+  it('✔️ only on won tips → wins', () => expect(marksHabit(rows(8, 9, 0, 0, 5))).toBe('wins'));
+  it('✅ and ❌ → both', () => expect(marksHabit(rows(8, 9, 0, 4, 5))).toBe('both'));
+  it('✅ on every post (decoration) → nothing', () => expect(marksHabit(rows(9, 9, 5, 0, 5))).toBeNull());
+  it('too few tips → nothing', () => expect(marksHabit(rows(3, 3, 0, 0, 2))).toBeNull());
+});

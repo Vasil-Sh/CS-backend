@@ -10,8 +10,9 @@ export const NO_OT = /без\s*(?:от|ot|овертайм\w*)(?![а-яa-z])|о�
 
 export interface TgCandidate { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; aliases1?: string[]; aliases2?: string[]; done?: boolean }
 /** oddsOnly: a channel that posts only the odds (the side it bets on); marks: 'wins' — the channel puts ✔️ on a tip that won
- *  and says nothing about one that lost (an unmarked tip is lost once its match is over). */
-export interface TgRules { oddsOnly?: 'p1' | 'p2'; marks?: 'wins' }
+ *  and says nothing about one that lost (an unmarked tip is lost once its match is over); 'both' — ✅ on won, ❌ on lost tips;
+ *  'none' — the admin turned the marks off (never learned again). */
+export interface TgRules { oddsOnly?: 'p1' | 'p2'; marks?: 'wins' | 'both' | 'none' }
 export type TgParsed =
   | { kind: 'other'; reason?: string; repeatOf?: number }
   | { kind: 'unknown'; reason: string; match?: TgCandidate; odds?: number | null }

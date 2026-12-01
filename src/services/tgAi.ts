@@ -65,6 +65,10 @@ export interface AiTip {
   more?: AiTip[] | null;
   /** The bookmaker of the slip (BC.GAME, 1win…) — what the channel usually posts. */
   bookmaker?: string | null;
+  /** The bookmaker's id of the bet printed on the slip («ID ставки: 2739…», «ID 423148907»). */
+  betId?: string | null;
+  /** One bet joining two conditions («winner & first half», «map 2 + total»): what it joins. */
+  combo?: string | null;
   /** A results summary the channel posted («вчора 5/6 ✅»): its claim, checked against ours. */
   report?: { won?: number | null; total?: number | null; period?: string | null } | null;
 }
@@ -84,12 +88,14 @@ Markets: match_winner (the series winner), map_winner (winner of map N — set "
 map_total (rounds / kills total on map N — set "map", "line", "over"), map_handicap (rounds handicap on map N — set "map", "pick", "line"), express (several matches in one bet — then list every match in "legs" with its own market, pick and odds, and give the total odds in "odds"), other.
 Football, basketball and other non-esports bets: isTip=false. A tip written only in text («беру NAVI П1 за 1.85», «ставлю на Spirit 1.7») is a tip too.
 A poll («хто виграє?») is not a tip. A summary of results («вчора 5/6 ✅», «за тиждень +12 юнітів») is not a tip: set "report" with won / total and the period.
-"bookmaker": the bookmaker of the slip when it is shown (BC.GAME, 1win, Stake, Roobet, Pinnacle…). Answer JSON only.`;
+"bookmaker": the bookmaker of the slip when it is shown (BC.GAME, 1win, Stake, Roobet, Pinnacle…). "betId": the bet's id printed on the slip («ID ставки: 2739506036443500835», «ID 423148907», «Купон №…») — digits only, else null.
+A single bet that joins two conditions («Победитель & первая половина», «карта 2 + тотал», a "bet builder") is still ONE tip: read its first condition into the usual fields and describe the whole in "combo" (e.g. "map 2 winner + first half winner"); null for an ordinary bet.
+A bet on a half of a map or on the pistol round is "other" with "combo" describing it. Answer JSON only.`;
 
 const FIELDS = `Answer with ONE JSON object: {"isTip": boolean, "game": "cs2"|"dota2"|"other"|null, "team1": string|null, "team2": string|null,
 "market": "match_winner"|"map_winner"|"total_maps"|"handicap"|"map_total"|"map_handicap"|"express"|"other"|null, "map": number|null, "pick": string|null,
 "line": number|null, "over": boolean|null, "noOt": boolean|null, "odds": number|null, "status": "won"|"lost"|"pending"|"void"|"cashout"|null, "stake": number|null, "currency": string|null,
-"payout": number|null, "bookmaker": string|null, "report": {"won": number|null, "total": number|null, "period": string|null}|null,
+"payout": number|null, "bookmaker": string|null, "betId": string|null, "combo": string|null, "report": {"won": number|null, "total": number|null, "period": string|null}|null,
 "legs": [{"team1","team2","market","map","pick","line","over","odds"}]|null,
 "more": [{"team1","team2","market","map","pick","line","over","noOt","odds","status","stake","currency","payout"}]|null}. No other text.`;
 
@@ -99,7 +105,7 @@ const SCHEMA = {
     isTip: { type: 'BOOLEAN' }, game: { type: 'STRING', nullable: true, enum: ['cs2', 'dota2', 'other'] },
     team1: { type: 'STRING', nullable: true }, team2: { type: 'STRING', nullable: true },
     market: { type: 'STRING', nullable: true, enum: ['match_winner', 'map_winner', 'total_maps', 'handicap', 'map_total', 'map_handicap', 'express', 'other'] },
-    bookmaker: { type: 'STRING', nullable: true },
+    bookmaker: { type: 'STRING', nullable: true }, betId: { type: 'STRING', nullable: true }, combo: { type: 'STRING', nullable: true },
     report: { type: 'OBJECT', nullable: true, properties: { won: { type: 'INTEGER', nullable: true }, total: { type: 'INTEGER', nullable: true }, period: { type: 'STRING', nullable: true } } },
     map: { type: 'INTEGER', nullable: true }, pick: { type: 'STRING', nullable: true }, line: { type: 'NUMBER', nullable: true },
     over: { type: 'BOOLEAN', nullable: true }, odds: { type: 'NUMBER', nullable: true }, noOt: { type: 'BOOLEAN', nullable: true },
@@ -347,6 +353,26 @@ ${captions.map((c, i) => `Post ${i + 1}:\n${c.slice(0, 1500)}`).join('\n\n')}`;
   return null;
 }
 export const batchStats = { requests: 0, posts: 0 };
+
+/** A slip names one team and shows the other by its logo: which of our candidate opponents' logos is on it (1-based), or null.
+ *  The first images are the slip, then one logo per candidate, in order. */
+export async function aiPickOpponent(team: string, slip: Img[], options: { name: string; logo: Img }[]): Promise<number | null> {
+  if (!slip.length || options.length < 2 || !readerReady()) return null;
+  await pace();
+  const prompt = `The first ${slip.length} image(s) show a bet slip on «${team}». The opponent of ${team} is shown on the slip by its logo (maybe with its name).
+The next ${options.length} images are team logos, in this order: ${options.map((o, i) => `${i + 1}) ${o.name}`).join(', ')}.
+Which of these is the opponent on the slip? Answer JSON {"choice": number|null} — the number of the logo, or null when none of them is on the slip or you are not sure.`;
+  const schema = { type: 'OBJECT', properties: { choice: { type: 'INTEGER', nullable: true } } };
+  const check = (txt: string) => { try { const j = JSON.parse(txt) as { choice?: unknown }; return j.choice === null || j.choice === undefined || Number.isInteger(j.choice) ? '' : 'не число'; } catch { return 'відповідь не JSON'; } };
+  for (const p of readerOrder()) {
+    if (p.id !== 'gemini' && p.id !== 'gemini-lite') continue; // several images in one request: the Gemini readers
+    const r = await ask(p, prompt, [...slip, ...options.map((o) => o.logo)], schema, check);
+    if (!r.raw) continue;
+    const c = (r.raw as { choice?: number | null }).choice;
+    return c && c >= 1 && c <= options.length ? c : null;
+  }
+  return null;
+}
 
 /** One reader on one post, for the reference check: its answer or why not. */
 export async function askOne(id: string, caption: string, imgs: Img[]): Promise<{ tip?: AiTip; why?: string }> {
