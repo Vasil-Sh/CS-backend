@@ -182,6 +182,17 @@ export function jsonIn(t: string): string | null {
   return null;
 }
 
+/** A name a reader wrote for «nobody» («null», «unknown», «?», «TBD»): no name. */
+const NO_NAME = /^\s*(null|none|undefined|unknown|n\/?a|tbd|tba|\?+|-+|—|невідомо|неизвестно)\s*$/i;
+export function cleanTip(t: AiTip): AiTip {
+  if (!t || typeof t !== 'object') return t;
+  const n = (x?: string | null) => (x && !NO_NAME.test(x) ? x : null);
+  const out: AiTip = { ...t, team1: n(t.team1), team2: n(t.team2), pick: n(t.pick) };
+  if (Array.isArray(t.more)) out.more = t.more.map(cleanTip);
+  if (Array.isArray(t.legs)) out.legs = t.legs.map(cleanTip);
+  return out;
+}
+
 /** One reader on one post: the parsed answer, or why not. */
 async function ask(p: Provider, prompt: string, imgs: Img[], schema: object = SCHEMA, check: (txt: string) => string = (t) => answerProblem({ candidates: [{ content: { parts: [{ text: t }] } }] })): Promise<{ tip?: AiTip; raw?: unknown; why?: string }> {
   const key = p.key(), s = st(p.id), model = p.model();
@@ -211,7 +222,7 @@ async function ask(p: Provider, prompt: string, imgs: Img[], schema: object = SC
       let raw: unknown;
       try { raw = JSON.parse(txt); } catch { s.failed++; s.lastError = `відповідь не JSON: ${txt.replace(/\s+/g, ' ').slice(0, 80)}`; if (++s.streak >= 3) { s.restUntil = Date.now() + 30 * 60_000; s.streak = 0; } return { why: s.lastError }; }
       s.streak = 0;
-      return { tip: raw as AiTip, raw };
+      return { tip: cleanTip(raw as AiTip), raw };
     }
     const raw = await res.text();
     let msg = raw;
@@ -348,7 +359,7 @@ ${captions.map((c, i) => `Post ${i + 1}:\n${c.slice(0, 1500)}`).join('\n\n')}`;
   };
   for (const p of readerOrder()) {
     const r = await ask(p, prompt, [], schema, check);
-    if (r.raw) { batchStats.requests++; batchStats.posts += captions.length; return ((r.raw as { posts: AiTip[] }).posts).map((t) => ({ ...t, by: `${p.label} · пакетом`, byId: p.id })); }
+    if (r.raw) { batchStats.requests++; batchStats.posts += captions.length; return ((r.raw as { posts: AiTip[] }).posts).map((t) => ({ ...cleanTip(t), by: `${p.label} · пакетом`, byId: p.id })); }
   }
   return null;
 }

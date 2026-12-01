@@ -14,7 +14,7 @@ import { closeOcr, ocrImage, slipFromOcr } from './tgOcr';
 import { feedMatches, placedLive, sameName, verifyTips, type FeedMatch, type Leg } from './tgVerify';
 import { recordServerError } from './serverErrors';
 import { abbreviations } from '../utils/teamAbbrev';
-import { aiLine, aiPickOpponent, aiReadBatch, aiReadPost, currencyCode, loadImages, readerReady, type AiRead, type AiTip, type Img } from './tgAi';
+import { aiLine, aiPickOpponent, aiReadBatch, cleanTip, aiReadPost, currencyCode, loadImages, readerReady, type AiRead, type AiTip, type Img } from './tgAi';
 import { bookmakerOf, bookName, comboOf, slipBet, slipIdOf } from './tgSlip';
 import { getDota2LogoDir, getLocalLogoDir, lookupDota2LocalLogo, lookupLocalLogo } from './logoStore';
 import { normalizeLogoName, readCustomLogo } from './teamLogos';
@@ -132,7 +132,7 @@ async function readPost(ctx: Ctx, post: PagePost): Promise<Read> {
       // and a reading the admin found wrong or fixed is never reused
       const hit = (await pool.query<{ ai_raw: AiTip; text: string | null }>(`SELECT ai_raw, text FROM tg_posts WHERE img_hash = $1 AND ai_raw IS NOT NULL AND NOT ai_wrong AND read_wrong IS NOT TRUE AND fixed_by IS NULL
           AND read_by IN ('ai', 'slip') ORDER BY posted_at DESC LIMIT 5`, [hash])).rows.find((r) => sameCaption(r.text, post.text));
-      if (hit) { ai = { ...hit.ai_raw, by: 'вже читали цей скрін' }; readBy = 'cache'; saved.cache++; }
+      if (hit) { ai = { ...cleanTip(hit.ai_raw), by: 'вже читали цей скрін' }; readBy = 'cache'; saved.cache++; }
     }
     if (!ai && post.photos.length) {
       // the tip written in the caption, the screenshot only for the money: the caption parsed, the money by OCR — no request
@@ -362,6 +362,10 @@ async function repeatOf(handle: string, post: PagePost, p: TgParsed, slip?: Slip
   const same = prev.rows.find((r) => {
     // the bookmaker's id of the bet settles it: the same id is the same bet, another id is another bet
     if (slipId && r.slip_id) return r.kind === 'bet' && r.slip_id === slipId;
+    // a slip we could not tie to a match, but the same money at the same odds as a tip of the channel: that tip posted again
+    const loose = p.kind === 'unknown' || (p.kind === 'bet' && p.match.id.startsWith('tg:'));
+    if (loose && p.odds != null && slip?.stake && r.kind === 'bet' && r.odds != null && r.stake != null
+      && Math.abs(Number(r.odds) - p.odds) < 0.015 && Math.abs(Number(r.stake) - slip.stake) <= Math.max(1, slip.stake * 0.01)) return true;
     // the same pick on the same match: the same market, or the same odds (one bet shown on a share card and on the bookmaker's slip)
     if (p.kind === 'bet') {
       if (r.kind !== 'bet') return false;
@@ -373,9 +377,6 @@ async function repeatOf(handle: string, post: PagePost, p: TgParsed, slip?: Slip
       const samePick = !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a))));
       return samePick && p.odds != null && r.odds != null && Math.abs(Number(r.odds) - p.odds) < 0.015;
     }
-    // a slip we could not tie to a match, but the same money at the same odds as a tip of the channel: that tip posted again
-    if (p.kind === 'unknown' && p.odds != null && slip?.stake && r.kind === 'bet' && r.odds != null && r.stake != null
-      && Math.abs(Number(r.odds) - p.odds) < 0.015 && Math.abs(Number(r.stake) - slip.stake) <= Math.max(1, slip.stake * 0.01)) return true;
     if (p.kind === 'unknown' && p.match) return r.kind === 'unknown' && r.match_id === p.match.id && r.reason === p.reason;
     return t.length >= 12 && norm(r.text) === t;
   });

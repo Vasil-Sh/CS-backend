@@ -29,3 +29,11 @@ describe('the model answer → the parser', () => {
     expect([currencyCode('₴'), currencyCode('грн'), currencyCode('₽'), currencyCode('USDT'), currencyCode('$')]).toEqual(['UAH', 'UAH', 'RUB', 'USDT', 'USD']);
   });
 });
+
+import { cleanTip } from './tgAi';
+describe('a reader writing «null» for a team', () => {
+  it('is no name', () => {
+    const t = cleanTip({ isTip: true, team1: 'BB', team2: 'null', pick: 'BB', more: [{ isTip: true, team1: 'unknown', team2: 'NAVI' }] });
+    expect([t.team1, t.team2, t.pick, t.more?.[0].team1]).toEqual(['BB', null, 'BB', null]);
+  });
+});
