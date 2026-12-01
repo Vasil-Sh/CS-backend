@@ -102,5 +102,5 @@ export async function matchChannels(matchId: string, team1: string, team2: strin
       roi: s?.roi ?? null, clv: s?.clv ?? null, n: s?.n ?? 0, good: isGood(s) };
   }).sort((a, b) => Number(b.good) - Number(a.good) || (b.roi ?? -999) - (a.roi ?? -999));
   const ag = agreement(list.filter((x) => x.good && x.side).map((x) => x.side as 1 | 2));
-  return { channels: list, agreement: ag ? { ...ag, ...(await agreementRate()) } : null };
+  return { channels: list, agreement: ag ? { ...ag, rate: await agreementRate() } : null };
 }

@@ -711,7 +711,8 @@ tg.get('/admin/tg-sources/:handle/stats', requireAuth, requireAdmin, async (c) =
   const clv = Number(cl.n) ? { n: Number(cl.n), avg: Math.round(Number(cl.avg || 0) * 1000) / 10, better: Math.round((Number(cl.better) / Number(cl.n)) * 100) } : null;
   const oddsBand = (o: number | null) => (!o ? 'без кф' : o < 1.5 ? 'до 1,50' : o < 2 ? '1,50 – 2,00' : '2,00 і більше');
   const byOdds = group((r) => oddsBand(r.odds)).filter((x) => x.name !== 'без кф').sort((a, b) => ['до 1,50', '1,50 – 2,00', '2,00 і більше'].indexOf(a.name) - ['до 1,50', '1,50 – 2,00', '2,00 і більше'].indexOf(b.name));
-  const byTier = group((r) => (r.tier ? `Тір ${r.tier.toUpperCase()}` : 'Тір невідомий')).sort((a, b) => a.name.localeCompare(b.name));
+  const TIERS = ['Тір S', 'Тір A', 'Тір B', 'Тір C', 'Тір D', 'Тір невідомий'];
+  const byTier = group((r) => (r.tier ? `Тір ${r.tier.toUpperCase()}` : 'Тір невідомий')).sort((a, b) => TIERS.indexOf(a.name) - TIERS.indexOf(b.name));
   const byWeekday = group((r) => (r.dow >= 6 ? 'Сб – Нд' : 'Пн – Пт')).sort((a, b) => b.name.localeCompare(a.name));
   return c.json({ money, chase, risk, months, chart, byGame: group((r) => (r.game === 'dota2' ? 'Dota 2' : 'CS2')), byMarket: group((r) => kindOf(r.market)), byOdds, byTier, byWeekday, honesty, clv, streaks: { best, worst, current: cur }, summaries });
 });
