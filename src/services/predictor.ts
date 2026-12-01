@@ -170,7 +170,7 @@ async function eloBook() {
 
 // ── what the match is played under: each team's maps (3 months), a roster change (30 days), the last game, a new Dota patch ──
 export interface Context { maps: Map<string, Map<string, MapStat>>; pool: string[]; changed: Map<string, string>; lastAt: Map<string, number>; patchAt: number | null; patch: string | null }
-let ctxCache: Partial<Record<Game, { at: number; c: Context }>> = {};
+const ctxCache: Partial<Record<Game, { at: number; c: Context }>> = {};
 async function context(game: Game, resolve: (n: string) => string): Promise<Context> {
   const hit = ctxCache[game];
   if (hit && Date.now() - hit.at < 30 * 60_000) return hit.c;

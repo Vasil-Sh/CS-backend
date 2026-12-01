@@ -8,8 +8,10 @@ import { normalizeTeam } from '../utils/matchUtils';
 /** «Победитель (без ОТ)», «без овертайма», «основное время», «regular time»: the map's winner in regulation only — an overtime loses it. */
 export const NO_OT = /без\s*(?:от|ot|овертайм\w*)(?![а-яa-z])|основн\w*\s+врем|основн\w*\s+час|regular\s+time|regulation|\(no\s*ot\)|3[\s-]?way/i;
 
-export interface TgCandidate { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; aliases1?: string[]; aliases2?: string[] }
-export interface TgRules { oddsOnly?: 'p1' | 'p2' }
+export interface TgCandidate { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; aliases1?: string[]; aliases2?: string[]; done?: boolean }
+/** oddsOnly: a channel that posts only the odds (the side it bets on); marks: 'wins' — the channel puts ✔️ on a tip that won
+ *  and says nothing about one that lost (an unmarked tip is lost once its match is over). */
+export interface TgRules { oddsOnly?: 'p1' | 'p2'; marks?: 'wins' }
 export type TgParsed =
   | { kind: 'other'; reason?: string; repeatOf?: number }
   | { kind: 'unknown'; reason: string; match?: TgCandidate; odds?: number | null }
@@ -120,7 +122,8 @@ export function parseTgPost(text: string, postedAt: string, cands: TgCandidate[]
   }
   // one team only (a screenshot of a single pick): its match around the time of the post, if there is exactly one
   if (!match && halves.length) {
-    const near = halves.filter((h) => { const st = Date.parse(h.c.start); return !Number.isFinite(st) || !Number.isFinite(at) || (st >= at - 5 * 3600_000 && st <= at + 18 * 3600_000); });
+    // a match of that team already over when the tip was posted (began 2.5 h before it and finished) is another game of the team
+    const near = halves.filter((h) => { const st = Date.parse(h.c.start); return !Number.isFinite(st) || !Number.isFinite(at) || (st >= at - 5 * 3600_000 && st <= at + 18 * 3600_000 && !(h.c.done && st < at - 2.5 * 3600_000)); });
     const ids = new Set(near.map((h) => h.c.id));
     if (ids.size === 1) { const h = near[0]; match = h.c; if (h.side === 1) p1 = h.pos; else p2 = h.pos; }
   }
@@ -245,6 +248,15 @@ export function parseTgPage(html: string): TgPage {
     posts.push({ id: Number(m[1]), at: new Date(dt[1]).toISOString(), text: tm ? htmlText(tm[1]) : pollQ ? htmlText(pollQ) : '', photos: photos.slice(0, 6), ...(poll ? { poll: true } : {}), ...(rp ? { replyTo: Number(rp[1]) } : {}) });
   }
   return { title: title ? htmlText(title) : null, subscribers, posts, isPublic: /tgme_channel_info|tgme_widget_message/.test(html) };
+}
+
+/** A tip's own marks at its start or end («✔️✔️✔️ Мы тоже умеем…», a line of ✅): the channel's result on the tip itself. */
+export function ownMark(text: string): 'Win' | 'Loss' | null {
+  const t = (text || '').trim();
+  const W = '(?:✅|✔️|✔|☑️)', X = '(?:❌|✖️)';
+  const edge = (m: string) => new RegExp(`^${m}+|${m}+$|^\\s*${m}+\\s*$`, 'mu').test(t);
+  const w = edge(W), l = edge(X);
+  return w && !l ? 'Win' : l && !w ? 'Loss' : null;
 }
 
 /** The result a channel writes about its tip («✅✅✅», «зашло», «❌ минус», «возврат»): Win / Loss / Void, or null.

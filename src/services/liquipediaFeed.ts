@@ -244,8 +244,6 @@ export function decidedScore(s1: number | null | undefined, s2: number | null | 
 const noScore = (m: TipsGgMatch) => m.status === 'finished' && !decidedScore(m.score1, m.score2, m.type);
 /** Never marked finished by the ticker, 6 h after its start. */
 const stuck = (m: TipsGgMatch) => m.status !== 'finished' && Date.parse(m.startDate) < Date.now() - 6 * 3_600_000;
-/** Maps to win the series: BO1 → 1, BO3 → 2, BO5 → 3. */
-const winsNeeded = (type?: string | null) => { const n = Number(String(type || '').replace(/\D/g, '')) || 1; return Math.ceil(n / 2); };
 
 function writeCache(game: 'cs2' | 'dota2', fresh: TipsGgMatch[]): TipsGgMatch[] {
   // The ticker drops a match soon after it ends: keep today's finished ones we already had, so «матчів сьогодні» does not shrink —

@@ -332,6 +332,10 @@ export async function verifyTips(): Promise<number> {
   for (const r of rows) {
     try { n += await verifyOne(r); } catch (e) { verifyErrors.push(`${r.handle}/${r.post_id}: ${(e as Error).message}`); if (verifyErrors.length > 20) verifyErrors.shift(); }
   }
+  // a channel that marks only its won tips (✔️): a tip still unmarked 10 h after the post, with no result of ours, lost
+  await pool.query(`UPDATE tg_posts p SET result = 'Loss', settled_by = 'mark' FROM tg_channels c
+      WHERE c.handle = p.handle AND c.rules->>'marks' = 'wins' AND p.kind = 'bet' AND p.result IS NULL AND p.fixed_by IS NULL
+        AND p.posted_at < now() - interval '10 hours' AND p.posted_at > now() - interval '4 days'`).catch((e) => console.warn('[tg] marks:', (e as Error).message));
   return n;
 }
 /** The last errors of the check (the admin's «Перевірити зараз» shows them). */

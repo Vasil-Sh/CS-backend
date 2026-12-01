@@ -7,7 +7,7 @@ import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { pool } from '../db/client';
 import { cleanHandle, validHandle } from './telegramAvatar';
-import { parseTgPage, parseTgPost, resultMark, type TgCandidate, type TgParsed, type TgRules } from './tgPostParser';
+import { ownMark, parseTgPage, parseTgPost, resultMark, type TgCandidate, type TgParsed, type TgRules } from './tgPostParser';
 import { teamKey } from './matchFeed';
 import { isNight } from './nightMode';
 import { closeOcr, ocrImage, slipFromOcr } from './tgOcr';
@@ -64,19 +64,20 @@ export async function tgCandidates(since?: string): Promise<TgCandidate[]> {
     const f = join(process.cwd(), '.cache', `${game}_matches.json`);
     try {
       if (!existsSync(f)) continue;
-      const data = JSON.parse(readFileSync(f, 'utf8')).data as { id: string; nameTeam1: string; nameTeam2: string; startDate?: string | null; date: string }[];
+      const data = JSON.parse(readFileSync(f, 'utf8')).data as { id: string; nameTeam1: string; nameTeam2: string; startDate?: string | null; date: string; status?: string }[];
       for (const m of data || []) {
         if (!m?.id || !m.nameTeam1 || !m.nameTeam2) continue;
-        out.set(m.id, { id: String(m.id), game, team1: String(m.nameTeam1), team2: String(m.nameTeam2), start: m.startDate || `${m.date}T12:00:00Z`, aliases1: aliases(game, String(m.nameTeam1)), aliases2: aliases(game, String(m.nameTeam2)) });
+        out.set(m.id, { id: String(m.id), game, team1: String(m.nameTeam1), team2: String(m.nameTeam2), start: m.startDate || `${m.date}T12:00:00Z`, aliases1: aliases(game, String(m.nameTeam1)), aliases2: aliases(game, String(m.nameTeam2)), ...(m.status === 'finished' ? { done: true } : {}) });
       }
     } catch { /* a broken cache is skipped */ }
   }
+  for (const fm of feedMatches()) { const c = out.get(fm.id); if (c && fm.status === 'finished') c.done = true; }
   const hist = await pool.query<{ id: string; game: string; team1: string; team2: string; date: string }>(
     `SELECT match_id AS id, game, team1, team2, to_char(date, 'YYYY-MM-DD') AS date FROM matches_history WHERE date >= LEAST(CURRENT_DATE - 3, COALESCE($1::date - 1, CURRENT_DATE - 3))`, [since ? since.slice(0, 10) : null]).catch(() => ({ rows: [] as { id: string; game: string; team1: string; team2: string; date: string }[] }));
   for (const m of hist.rows) {
     if (out.has(m.id)) continue;
     const game = m.game === 'dota2' ? 'dota2' : 'cs2';
-    out.set(m.id, { id: m.id, game, team1: m.team1, team2: m.team2, start: `${m.date}T12:00:00Z`, aliases1: aliases(game, m.team1), aliases2: aliases(game, m.team2) });
+    out.set(m.id, { id: m.id, game, team1: m.team1, team2: m.team2, start: `${m.date}T12:00:00Z`, aliases1: aliases(game, m.team1), aliases2: aliases(game, m.team2), done: true });
   }
   // matches our feed does not have, but another channel already named in full (a tier-3 cup): a slip that writes one team
   // and shows the other by its logo finds its opponent there — at the time of the earliest post about it
@@ -300,7 +301,9 @@ async function repeatOf(handle: string, post: PagePost, p: TgParsed, slip?: Slip
     // the same pick on the same match: the same market, or the same odds (one bet shown on a share card and on the bookmaker's slip)
     if (p.kind === 'bet') {
       if (r.kind !== 'bet') return false;
-      if (r.match_id === p.match.id && r.pick === p.pick && r.market === p.market) return true;
+      // the same pick on the same map at other odds is one more bet (the admin adds to the tip later in the match), not a repeat
+      const otherOdds = p.odds != null && r.odds != null && Math.abs(Number(r.odds) - p.odds) >= 0.015;
+      if (r.match_id === p.match.id && r.pick === p.pick && r.market === p.market) return !otherOdds;
       // the same team at the same odds within two days — whatever the two slips call the match or the market
       const a = normalizeTeam(r.pick || ''), b = normalizeTeam(p.pick || '');
       const samePick = !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a))));
@@ -556,7 +559,8 @@ async function handlePost(ctx: Ctx, post: PagePost, backfill: boolean): Promise<
   // an edited tip: the line the channel added («✅ зашло», «❌») is its result
   const before = backfill && parsed.kind === 'bet' ? (await pool.query<{ text: string | null; edited_at: string | null }>('SELECT text, edited_at FROM tg_posts WHERE handle = $1 AND post_id = $2', [handle, post.id])).rows[0] : undefined;
   const added = before?.edited_at && before.text ? post.text.split('\n').filter((l) => l.trim() && !before.text!.includes(l.trim())).join(' ') : '';
-  const editMark = added ? resultMark(added) : null;
+  // a channel that marks its won tips (✔️ on the tip itself): the marks of the post are its result
+  const editMark = (added ? resultMark(added) : null) ?? (parsed.kind === 'bet' && ch.rules?.marks === 'wins' ? ownMark(post.text) : null);
   // a settled slip the reader did not take for a tip («Выиграна · Ординар … 243 USDT»): the result and the money of the tip it belongs to
   if (parsed.kind === 'other' && !parsed.reason && slip && slip.status !== 'pending') parsed = await resultSlip(handle, post, tip ?? { isTip: false }, slip, full) ?? parsed;
   await savePost(handle, post, ocr, parsed, backfill);

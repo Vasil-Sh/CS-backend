@@ -102,3 +102,34 @@ describe('pick named without the generic word', () => {
     expect(p.kind === 'bet' && p.pick).toBe('Team Liquid');
   });
 });
+
+import { ownMark } from './tgPostParser';
+describe('a tip of one team when that team already played earlier the same day', () => {
+  const at = '2026-12-01T15:16:00Z';
+  const pure: TgCandidate = { id: 'lp-b8-pure', game: 'cs2', team1: 'B8', team2: 'PURE', start: '2026-12-01T11:00:00Z', done: true };
+  const next: TgCandidate = { id: 'lp-b8-next', game: 'cs2', team1: 'B8', team2: 'Inner Circle', start: '2026-12-01T15:00:00Z' };
+  it('skips the finished morning match', () => {
+    const p = parseTgPost('B8 - Победа на карте #2 1.443', at, [pure, next]);
+    expect(p.kind === 'bet' && p.match.id).toBe('lp-b8-next');
+  });
+  it('does not settle it on the finished match when the next one is unknown', () => {
+    const p = parseTgPost('B8 - Победа на карте #2 1.443', at, [pure]);
+    expect(p.kind === 'bet' && p.match.id === 'lp-b8-pure').toBe(false);
+  });
+  it('still takes a match of that team that is going on', () => {
+    const p = parseTgPost('B8 - Победа на карте #2 1.443', at, [{ ...pure, done: false }]);
+    expect(p.kind === 'bet' && p.match.id).toBe('lp-b8-pure');
+  });
+});
+
+describe('a tip marked by the channel itself', () => {
+  it('reads ✔️ at the start or end as won', () => {
+    expect(ownMark('✔️✔️✔️Мы тоже умеем бегать Володя')).toBe('Win');
+    expect(ownMark('Мы тоже умеем бегать\n✅✅')).toBe('Win');
+    expect(ownMark('❌ Мимо')).toBe('Loss');
+  });
+  it('ignores a tip with no marks or with marks in the middle', () => {
+    expect(ownMark('По базе пару раундов отдадут\n🚨twitch.tv/bolt_ru ✨')).toBeNull();
+    expect(ownMark('Ставлю ✅ на NaVI 1.8 сегодня')).toBeNull();
+  });
+});
