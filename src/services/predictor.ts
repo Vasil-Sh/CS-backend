@@ -2,6 +2,7 @@
 // (bookmakers, Polymarket, the Telegram channels' market), the verdict — «Вигідний» / «Надійний» / «Пропустити» — with the
 // risks that cut a match out, and after the match the result: calibration, ROI by verdict, the sources' weights learned from it.
 import { pool } from '../db/client';
+import { channelChances, matchChannels } from './tgConsensus';
 import type { TipsGgMatch } from './matchTypes';
 import { aliasResolver } from './matchFeed';
 import { generateLogoFallback } from './createMatchesRouter';
@@ -33,7 +34,7 @@ export function blend(ps: Partial<Record<Source, number | null>>, w: Record<Sour
   return sw ? sigmoid(sx / sw) : null;
 }
 
-export const DEFAULT_WEIGHTS: Record<Source, number> = { market: 0.6, elo: 0.2, rank: 0.1, pm: 0.1, tg: 0.05 };
+export const DEFAULT_WEIGHTS: Record<Source, number> = { market: 0.6, elo: 0.2, rank: 0.1, pm: 0.1, tg: 0.1 };
 
 /** The chance from the world ranking (HLTV for CS): rank 5 vs 20 → ≈ 75 %. A first guess the weights correct as results come in. */
 export function rankChance(r1: number | null | undefined, r2: number | null | undefined): number | null {
@@ -74,6 +75,8 @@ export interface PickInput {
   elo: number | null; eloGames: [number, number]; rank1?: number | null; rank2?: number | null;
   coeff1: number | null; coeff2: number | null; open1?: number | null; open2?: number | null;
   pm1?: number | null; pm2?: number | null; az1?: number | null; az2?: number | null; tg1?: number | null; tg2?: number | null; tgChannels?: number;
+  /** The good Telegram channels' own chance for team 1 (their picks weighted by their record) — before the channels' prices. */
+  tgPicks?: number | null;
   type?: string | null; tier?: string | null;
 }
 /** Value: our chance makes the price pay (≥ 5 % expected, chance ≥ 40 %). Safe: a 70 %+ chance at a price that is not too low.
@@ -81,7 +84,7 @@ export interface PickInput {
  *  Risks cut a match out: little history, the sources far apart, a bigger move of the price; a BO1 and a low tier are never «safe». */
 export function pick(x: PickInput, w: Record<Source, number> = DEFAULT_WEIGHTS): Pick {
   // the bookmakers' market: the odds feed's, else Azuro's (an on-chain bookmaker)
-  const market = devig(x.coeff1, x.coeff2) ?? devig(x.az1, x.az2), pm = devig(x.pm1, x.pm2), tg = (x.tgChannels ?? 0) >= 2 ? devig(x.tg1, x.tg2) : null;
+  const market = devig(x.coeff1, x.coeff2) ?? devig(x.az1, x.az2), pm = devig(x.pm1, x.pm2), tg = x.tgPicks ?? ((x.tgChannels ?? 0) >= 2 ? devig(x.tg1, x.tg2) : null);
   const elo = Math.min(...x.eloGames) >= 5 ? x.elo : null, rank = rankChance(x.rank1, x.rank2);
   const p1 = blend({ market, elo, rank, pm, tg }, w) ?? 0.5;
   const flags: string[] = [];
@@ -275,7 +278,7 @@ export async function snapshotPredictions(game: Game, list: TipsGgMatch[]): Prom
   lastSnap[game] = Date.now();
   const ahead = list.filter((m) => m.status === 'upcoming' && Date.parse(m.startDate) > Date.now() && Date.parse(m.startDate) < Date.now() + 48 * 3_600_000);
   if (!ahead.length) return 0;
-  const { book, key } = await eloBook(), { w } = await currentWeights(), risk = await getRisk(), tgp = await tgPrices(game, ahead);
+  const { book, key } = await eloBook(), { w } = await currentWeights(), risk = await getRisk(), tgp = await tgPrices(game, ahead), tgc = await channelChances(ahead.map((m) => ({ id: m.id, team1: m.nameTeam1, team2: m.nameTeam2 })));
   const resolve = await aliasResolver(game), ctx = await context(game, resolve);
   let n = 0;
   for (const m of ahead) {
@@ -290,7 +293,7 @@ export async function snapshotPredictions(game: Game, list: TipsGgMatch[]): Prom
       elo: ce.elo, eloGames: [book.games.get(a) || 0, book.games.get(b) || 0], // the world ranking: the feed's, else the local ranking store (HLTV for CS, our own for Dota) — as the app shows it
       rank1: m.positionTeam1 ?? rankOf(game, m.nameTeam1), rank2: m.positionTeam2 ?? rankOf(game, m.nameTeam2),
       coeff1: m.coeff1, coeff2: m.coeff2, open1: m.openCoeff1, open2: m.openCoeff2,
-      pm1: m.pmCoeff1, pm2: m.pmCoeff2, az1: m.azCoeff1, az2: m.azCoeff2, tg1: m.tgCoeff1, tg2: m.tgCoeff2, tgChannels: m.tgChannels, type: m.type, tier: m.tier,
+      pm1: m.pmCoeff1, pm2: m.pmCoeff2, az1: m.azCoeff1, az2: m.azCoeff2, tg1: m.tgCoeff1, tg2: m.tgCoeff2, tgChannels: m.tgChannels, tgPicks: tgc.get(m.id)?.p1 ?? null, type: m.type, tier: m.tier,
     }, w);
     if (ce.shift) r.p1 = Math.min(0.97, Math.max(0.03, r.p1 + ce.shift));
     r.flags.push(...ce.flags);
@@ -478,5 +481,7 @@ export async function predictionDetail(id: string) {
     tired: { a: !!lastAt.a && start - lastAt.a < 24 * 3_600_000 && start > lastAt.a, b: !!lastAt.b && start - lastAt.b < 24 * 3_600_000 && start > lastAt.b },
     roster: { a: ctx.changed.get(k1) ?? null, b: ctx.changed.get(k2) ?? null },
     patch: game === 'dota2' && ctx.patch ? { name: ctx.patch, fresh: !!ctx.patchAt && start - ctx.patchAt < 14 * 86_400_000 } : null,
+    // the Telegram channels' tips on the match and whether the good ones agree
+    tg: await matchChannels(r.match_id, r.team1, r.team2).catch(() => null),
   };
 }

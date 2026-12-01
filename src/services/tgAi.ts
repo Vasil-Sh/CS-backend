@@ -302,7 +302,7 @@ async function pace(): Promise<void> {
   nextAt = Date.now() + 6_000;
   await loadUsage();
 }
-export type AiRead = AiTip & { by?: string; byId?: string; doubt?: string };
+export type AiRead = AiTip & { by?: string; byId?: string; doubt?: string; /** the other reader's answer when the two disagree */ alt?: AiTip; altBy?: string };
 
 /** The post read by the first reader that answers well; a slip with money is read by a second one too — they must agree.
  *  `imgs` — screenshots already loaded (loadImages); `examples` — earlier posts of the channel the admin corrected. */
@@ -326,7 +326,7 @@ export async function aiReadPost(caption: string, photos: string[], hint = '', o
       }
       if (disagree(first.tip, r.tip)) {
         const show = (t: AiTip) => t.isTip ? `${t.market}${t.map ? ` ${t.map}` : ''} · ${t.pick || '—'} @${t.odds ?? '—'}` : 'не прогноз';
-        return { ...first.tip, by: first.p.label, byId: first.p.id, doubt: `${first.p.label}: ${show(first.tip)} | ${p.label}: ${show(r.tip)}` };
+        return { ...first.tip, by: first.p.label, byId: first.p.id, doubt: `${first.p.label}: ${show(first.tip)} | ${p.label}: ${show(r.tip)}`, alt: r.tip, altBy: p.label };
       }
       return { ...first.tip, by: `${first.p.label} + ${p.label}`, byId: first.p.id };
     }

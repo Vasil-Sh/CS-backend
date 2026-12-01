@@ -656,7 +656,8 @@ async function handlePost(ctx: Ctx, post: PagePost, backfill: boolean): Promise<
   // a settled slip the reader did not take for a tip («Выиграна · Ординар … 243 USDT»): the result and the money of the tip it belongs to
   if (parsed.kind === 'other' && !parsed.reason && slip && slip.status !== 'pending') parsed = await resultSlip(handle, post, tip ?? { isTip: false }, slip, full, slipId) ?? parsed;
   await savePost(handle, post, ocr, parsed, backfill);
-  const raw = tip ? Object.fromEntries(Object.entries(tip).filter(([k]) => !['by', 'byId', 'doubt'].includes(k))) : null;
+  const raw = tip ? Object.fromEntries(Object.entries(tip).filter(([k]) => !['by', 'byId', 'doubt', 'alt', 'altBy'].includes(k))) : null;
+  await pool.query('UPDATE tg_posts SET ai_alt = $3 WHERE handle = $1 AND post_id = $2', [handle, post.id, tip?.alt ? JSON.stringify({ ...tip.alt, by: tip.altBy, firstBy: tip.by }) : null]).catch(() => {});
   await pool.query('UPDATE tg_posts SET ai_raw = $3, ai_by = $4, read_by = $5, img_hash = COALESCE($6, img_hash), ai_wrong = false WHERE handle = $1 AND post_id = $2 AND fixed_by IS NULL',
     [handle, post.id, raw ? JSON.stringify(raw) : null, rd.readBy === 'ai' ? tip?.byId ?? null : null, rd.readBy, rd.hash ?? null]);
   if (tip?.report && parsed.kind === 'other' && parsed.reason === 'Підсумок') await pool.query('UPDATE tg_posts SET claim = $3 WHERE handle = $1 AND post_id = $2', [handle, post.id, JSON.stringify(tip.report)]);

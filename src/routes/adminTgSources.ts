@@ -10,7 +10,9 @@ import { accountEnabled, accountMedia, accountStats, inviteHash, joinInvite, med
 import { toUsd } from '../services/fxRates';
 import { chaseOf, honestyOf, stakeRiskOf } from '../services/tgHonesty';
 import { goldenRun, lastGolden, learnFromFix, runGolden } from '../services/tgLearn';
-import { diag, explainTip, feedMatches, verifyErrors, verifyTips } from '../services/tgVerify';
+import { diag, explainTip, feedMatches, sameName, verifyErrors, verifyTips } from '../services/tgVerify';
+import type { AiTip } from '../services/tgAi';
+import type { TgCandidate } from '../services/tgPostParser';
 
 /** «Telegram-джерела» in the admin: channels we read, their posts, the queue of posts we did not understand. */
 const tg = new Hono();
@@ -105,12 +107,14 @@ tg.get('/admin/tg-sources', requireAuth, requireAdmin, async (c) => {
       `SELECT handle, to_char(posted_at AT TIME ZONE 'Europe/Kyiv', 'YYYY-MM-DD') AS day, kind, reason, count(*) AS n FROM tg_posts
         WHERE posted_at > now() - interval '8 days' GROUP BY 1, 2, 3, 4`),
     // skill: CLV (the tip's odds against the closing odds of the match), and payoff by kind of bet
-    pool.query<{ handle: string; grp: string; n: string; priced: string; profit: string | null; clv_n: string; clv: string | null }>(
+    pool.query<{ handle: string; grp: string; n: string; priced: string; profit: string | null; clv_n: string; clv: string | null; clv_better: string; odds_n: string; odds_sum: string | null }>(
       `SELECT handle, CASE WHEN market = 'Match Winner' THEN 'match' WHEN market ~ '^Map \\d Winner' THEN 'map' WHEN market ~ 'Handicap' THEN 'hcp' WHEN market ~ 'Total' THEN 'total' ELSE 'other' END AS grp,
               count(*) FILTER (WHERE COALESCE(our_result, result) IN ('Win', 'Loss')) AS n,
               count(*) FILTER (WHERE odds IS NOT NULL AND COALESCE(our_result, result) IN ('Win', 'Loss')) AS priced,
               sum(CASE WHEN odds IS NOT NULL THEN CASE COALESCE(our_result, result) WHEN 'Win' THEN (odds - 1) * 100 WHEN 'Loss' THEN -100 END END) AS profit,
-              count(*) FILTER (WHERE closing_odds > 1 AND odds > 1) AS clv_n, avg(odds / closing_odds - 1) FILTER (WHERE closing_odds > 1 AND odds > 1) AS clv
+              count(*) FILTER (WHERE closing_odds > 1 AND odds > 1) AS clv_n, avg(odds / closing_odds - 1) FILTER (WHERE closing_odds > 1 AND odds > 1) AS clv,
+              count(*) FILTER (WHERE closing_odds > 1 AND odds > closing_odds) AS clv_better,
+              count(*) FILTER (WHERE odds > 1 AND part_of IS NULL) AS odds_n, sum(odds) FILTER (WHERE odds > 1 AND part_of IS NULL) AS odds_sum
          FROM tg_posts WHERE kind = 'bet' GROUP BY 1, 2`),
     // copies: a tip another channel posted earlier (same match, bet and side, within 2 days)
     pool.query<{ handle: string; src: string; n: string }>(
@@ -125,7 +129,8 @@ tg.get('/admin/tg-sources', requireAuth, requireAdmin, async (c) => {
     const clvN = rs.reduce((x, r) => x + Number(r.clv_n), 0), clvSum = rs.reduce((x, r) => x + Number(r.clv || 0) * Number(r.clv_n), 0);
     const kinds = rs.filter((r) => GRP[r.grp] && Number(r.priced) >= 3).map((r) => ({ kind: GRP[r.grp], n: Number(r.priced), roi: Math.round(Number(r.profit || 0) / Number(r.priced)) })).sort((a, b) => b.roi - a.roi);
     const cp = copies.rows.filter((r) => r.handle === h).sort((a, b) => Number(b.n) - Number(a.n))[0];
-    return { clv: clvN ? { avg: Math.round((clvSum / clvN) * 1000) / 10, n: clvN } : null, best: kinds[0] ?? null, worst: kinds.length > 1 ? kinds[kinds.length - 1] : null, copies: cp && Number(cp.n) >= 3 ? { from: cp.src, n: Number(cp.n) } : null };
+    const better = rs.reduce((x, r) => x + Number(r.clv_better || 0), 0), oN = rs.reduce((x, r) => x + Number(r.odds_n || 0), 0), oSum = rs.reduce((x, r) => x + Number(r.odds_sum || 0), 0);
+    return { clv: clvN ? { avg: Math.round((clvSum / clvN) * 1000) / 10, n: clvN, better: Math.round((better / clvN) * 100) } : null, avgOdds: oN ? Math.round((oSum / oN) * 100) / 100 : null, best: kinds[0] ?? null, worst: kinds.length > 1 ? kinds[kinds.length - 1] : null, copies: cp && Number(cp.n) >= 3 ? { from: cp.src, n: Number(cp.n) } : null };
   };
   const agg = new Map(all.rows.map((r) => [r.handle, r]));
   const rereading = new Map(again.rows.map((r) => [r.handle, Number(r.n)]));
@@ -270,19 +275,103 @@ tg.get('/admin/tg-sources/:handle/slips', requireAuth, requireAdmin, async (c) =
 /** GET /api/admin/tg-sources/:handle/posts — the channel's newest posts with what we made of them. */
 tg.get('/admin/tg-sources/:handle/posts', requireAuth, requireAdmin, async (c) => {
   // ?filter=tips|pending|slips|unknown and ?before=<posted_at> for «Показати ще»
+  // + the search and the filter: ?q= (text, teams, pick), ?result=Win|Loss|open|Void, ?book=, ?stake=with|without|big, ?game=cs2|dota2
   const f = c.req.query('filter'), before = c.req.query('before') || null, limit = 30;
-  const cond = f === 'tips' ? `AND kind = 'bet'` : f === 'pending' ? `AND kind = 'bet' AND result IS NULL` : f === 'slips' ? `AND stake IS NOT NULL` : f === 'unknown' ? `AND kind = 'unknown'` : '';
-  const { rows } = await pool.query(`SELECT ${postCols} FROM tg_posts WHERE handle = $1 ${cond} AND ($2::timestamptz IS NULL OR posted_at < $2::timestamptz) ORDER BY posted_at DESC LIMIT ${limit + 1}`, [c.req.param('handle'), before]);
+  const { where, args } = postFilter(c.req.query(), 3);
+  const cond = (f === 'tips' ? `AND kind = 'bet'` : f === 'pending' ? `AND kind = 'bet' AND result IS NULL` : f === 'slips' ? `AND stake IS NOT NULL` : f === 'unknown' ? `AND kind = 'unknown'` : '') + where;
+  const { rows } = await pool.query(`SELECT ${postCols} FROM tg_posts p WHERE handle = $1 ${cond} AND ($2::timestamptz IS NULL OR posted_at < $2::timestamptz) ORDER BY posted_at DESC LIMIT ${limit + 1}`, [c.req.param('handle'), before, ...args]);
   return c.json({ posts: withLive(rows.slice(0, limit).map(media(c))), more: rows.length > limit });
 });
 
-/** GET /api/admin/tg-posts/unrecognized — posts that look like tips but were not understood (not sorted yet, newest 100). */
+/** The posts' search and filter as SQL (numbered from $first): text, result, bookmaker, the stake, the game. */
+function postFilter(qs: Record<string, string>, first: number): { where: string; args: unknown[] } {
+  const args: unknown[] = [], w: string[] = [];
+  const arg = (v: unknown) => { args.push(v); return `$${first + args.length - 1}`; };
+  const q = (qs.q || '').trim().slice(0, 60);
+  if (q) { const a = arg(`%${q.toLowerCase()}%`); w.push(`(lower(coalesce(text, '')) LIKE ${a} OR lower(coalesce(team1, '')) LIKE ${a} OR lower(coalesce(team2, '')) LIKE ${a} OR lower(coalesce(pick, '')) LIKE ${a})`); }
+  const r = qs.result;
+  if (r === 'Win' || r === 'Loss' || r === 'Void') w.push(`kind = 'bet' AND COALESCE(our_result, result) = ${arg(r)}`);
+  else if (r === 'open') w.push(`kind = 'bet' AND COALESCE(our_result, result) IS NULL`);
+  if (qs.book) w.push(`lower(coalesce(bookmaker, '')) = ${arg(qs.book.toLowerCase().slice(0, 30))}`);
+  if (qs.stake === 'with') w.push('stake IS NOT NULL');
+  else if (qs.stake === 'without') w.push(`kind = 'bet' AND stake IS NULL`);
+  else if (qs.stake === 'big') w.push(`stake >= 5 * (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY o.stake) FROM tg_posts o WHERE o.handle = p.handle AND o.currency = p.currency AND o.stake > 0)`);
+  if (qs.game === 'cs2' || qs.game === 'dota2') w.push(`game = ${arg(qs.game)}`);
+  return { where: w.map((x) => ` AND ${x}`).join(''), args };
+}
+
+/** GET /api/admin/tg-sources/:handle/export.csv — the channel's posts (the same search and filter) as a CSV table for Excel / Google Sheets. */
+tg.get('/admin/tg-sources/:handle/export.csv', requireAuth, requireAdmin, async (c) => {
+  const handle = c.req.param('handle') || '';
+  const { where, args } = postFilter(c.req.query(), 2);
+  const { rows } = await pool.query<Record<string, unknown>>(
+    `SELECT post_id, posted_at, kind, reason, game, team1, team2, market, pick, odds, result, our_result, score, stake, currency, payout, bookmaker, slip_id, is_live, live_score, deleted_at, text
+       FROM tg_posts p WHERE handle = $1 ${where} ORDER BY posted_at DESC LIMIT 5000`, [handle, ...args]);
+  const head = ['№', 'Час', 'Тип', 'Причина', 'Гра', 'Команда 1', 'Команда 2', 'Ставка', 'На кого', 'Кф', 'Результат каналу', 'Наш результат', 'Рахунок', 'Сума', 'Валюта', 'Виплата', 'Букмекер', 'ID ставки', 'Наживо', 'Рахунок на момент поста', 'Видалено', 'Текст'];
+  const cell = (v: unknown) => { const t = v == null ? '' : v instanceof Date ? v.toISOString() : String(v); return /[",;\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+  const csv = '\ufeff' + [head.join(';'), ...rows.map((r) => Object.values(r).map(cell).join(';'))].join('\r\n');
+  audit(c.get('user'), 'GET', `/admin/tg-sources/${handle}/export.csv`, { n: rows.length });
+  return new Response(csv, { headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="tg-${handle}.csv"` } });
+});
+
+/** One tap in the queue: the fix the admin's «Розібрати» would send (match, market, side, line, odds), from a reader's answer on a match. */
+type Fix = { kind: 'bet'; matchId: string; market: string; side?: 1 | 2; line?: number; over?: boolean; map?: number; odds?: number | null };
+export function fixOf(ai: AiTip | null | undefined, m: { id: string; team1: string; team2: string }): Fix | null {
+  if (!ai?.isTip) return null;
+  const side = sameName(ai.pick, m.team1) ? 1 : sameName(ai.pick, m.team2) ? 2 : 0;
+  const odds = ai.odds != null && ai.odds > 1 ? ai.odds : null, map = ai.map ? Math.min(5, Math.max(1, ai.map)) : undefined;
+  switch (ai.market) {
+    case 'match_winner': return side ? { kind: 'bet', matchId: m.id, market: 'Match Winner', side, odds } : null;
+    case 'map_winner': return side && map ? { kind: 'bet', matchId: m.id, market: 'Map', side, map, odds } : null;
+    case 'handicap': return side && ai.line != null ? { kind: 'bet', matchId: m.id, market: 'Handicap', side, line: ai.line, odds } : null;
+    case 'total_maps': return ai.line != null ? { kind: 'bet', matchId: m.id, market: 'Total', line: ai.line, over: ai.over !== false, odds } : null;
+    case 'map_handicap': return side && map && ai.line != null ? { kind: 'bet', matchId: m.id, market: 'MapHandicap', side, map, line: ai.line, odds } : null;
+    case 'map_total': return map && ai.line != null ? { kind: 'bet', matchId: m.id, market: 'MapTotal', map, line: ai.line, over: ai.over !== false, odds } : null;
+    default: return null;
+  }
+}
+const MK: Record<string, string> = { match_winner: 'Перемога', map_winner: 'Карта', handicap: 'Фора', total_maps: 'Тотал карт', map_handicap: 'Фора раундів', map_total: 'Тотал раундів' };
+const showAi = (a: AiTip) => `${MK[a.market || ''] || 'Ставка'}${a.map ? ` ${a.map}` : ''}${a.line != null ? ` ${a.line > 0 && a.market !== 'total_maps' && a.market !== 'map_total' ? '+' : ''}${a.line}` : ''}${a.pick ? ` · ${a.pick}` : ''}${a.odds ? ` @${a.odds}` : ''}`;
+
+/** GET /api/admin/tg-posts/unrecognized — posts that look like tips but were not understood (not sorted yet, newest 100).
+ *  Each gets what to pick in one tap: the matches of the team it names around the post, or the two readers' readings. */
 tg.get('/admin/tg-posts/unrecognized', requireAuth, requireAdmin, async (c) => {
   // the post columns in a subquery, the channel's title joined outside — no column name clashes («game», «handle»)
-  const { rows } = await pool.query(
-    `SELECT x.*, ch.title FROM (SELECT ${postCols} FROM tg_posts WHERE (kind = 'unknown' AND fixed_by IS NULL) OR (kind = 'bet' AND mismatch) OR (kind = 'bet' AND doubt IS NOT NULL AND fixed_by IS NULL)) x
+  const { rows } = await pool.query<Record<string, unknown> & { postedAt: string; matchId: string | null; team1: string | null; team2: string | null; kind: string; reason: string | null; ai_raw: AiTip | null; ai_alt: (AiTip & { by?: string; firstBy?: string }) | null }>(
+    `SELECT x.*, ch.title FROM (SELECT ${postCols}, ai_raw, ai_alt FROM tg_posts WHERE (kind = 'unknown' AND fixed_by IS NULL) OR (kind = 'bet' AND mismatch) OR (kind = 'bet' AND doubt IS NOT NULL AND fixed_by IS NULL)) x
        LEFT JOIN tg_channels ch ON ch.handle = x.handle ORDER BY x.mismatch DESC, x."postedAt" DESC LIMIT 100`);
-  return c.json({ posts: rows.map(media(c)) });
+  let cands: TgCandidate[] | null = null;
+  const feed = new Map(feedMatches().map((m) => [m.id, m]));
+  const out: ({ photos?: string[] } & Record<string, unknown>)[] = [];
+  for (const r of rows) {
+    const { ai_raw: ai, ai_alt: alt, ...post } = r;
+    const suggest: { label: string; sub: string; fix: Fix; dim?: boolean }[] = [];
+    const at = new Date(r.postedAt).getTime();
+    // a match not found: our matches of the team(s) it names around the post (one over before the post — dimmed)
+    if (r.kind === 'unknown' && ai?.isTip && (!r.matchId || /^Матч не знайдено/.test(r.reason || ''))) {
+      cands ??= await tgCandidates(new Date(Date.now() - 30 * DAY).toISOString());
+      const named = [ai.team1, ai.team2, ai.pick].filter((x): x is string => !!x && x.length >= 2);
+      const near = cands.filter((m) => named.some((n) => sameName(n, m.team1) || sameName(n, m.team2)) && Math.abs(Date.parse(m.start) - at) < 20 * 3_600_000)
+        .sort((a, b) => Math.abs(Date.parse(a.start) - at) - Math.abs(Date.parse(b.start) - at)).slice(0, 3);
+      for (const m of near) {
+        const fix = fixOf(ai, m) ?? (fixOf({ ...ai, pick: named.find((n) => sameName(n, m.team1) || sameName(n, m.team2)) }, m));
+        if (!fix) continue;
+        const f = feed.get(m.id), st = Date.parse(m.start), over = (f?.status === 'finished' || m.done) && st < at - 2.5 * 3_600_000;
+        const when = new Date(st).toLocaleString('uk-UA', { timeZone: 'Europe/Kyiv', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+        suggest.push({ label: `${m.team1} — ${m.team2}`, sub: `${when}${over ? ` · вже закінчився${f?.score1 != null ? ` ${f.score1}:${f.score2}` : ''}` : f?.status === 'live' ? ' · йде' : ''} · ${showAi(ai)}`, fix, ...(over ? { dim: true } : {}) });
+      }
+    }
+    // two readers read it differently: both readings on the post's match
+    if (alt && ai?.isTip && r.matchId && r.team1 && r.team2 && !r.matchId.startsWith('tg:express')) {
+      const m = { id: r.matchId, team1: r.team1, team2: r.team2 };
+      for (const [a, by] of [[ai, alt.firstBy || 'Перший читач'], [alt, alt.by || 'Другий читач']] as const) {
+        const fix = fixOf(a as AiTip, m);
+        if (fix && !suggest.some((x) => JSON.stringify(x.fix) === JSON.stringify(fix))) suggest.push({ label: showAi(a as AiTip), sub: String(by), fix });
+      }
+    }
+    out.push({ ...post, ...(suggest.length ? { suggest } : {}) } as { photos?: string[] } & Record<string, unknown>);
+  }
+  return c.json({ posts: out.map(media(c)) });
 });
 
 /** GET /api/admin/tg-posts/matches?q= — matches a post can be tied to: today, tomorrow, live (feed) and the last 30 days. */
@@ -311,7 +400,8 @@ tg.get('/admin/tg-posts/sample', requireAuth, requireAdmin, async (c) => {
 tg.post('/admin/tg-posts/:handle/:postId/check', requireAuth, requireAdmin, async (c) => {
   const actor = c.get('user'), handle = c.req.param('handle') || '', postId = Number(c.req.param('postId'));
   const b = await c.req.json().catch(() => ({})) as { ok?: boolean };
-  const { rowCount } = await pool.query('UPDATE tg_posts SET read_wrong = $3, checked_by = $4, checked_at = now() WHERE handle = $1 AND post_id = $2', [handle, postId, b.ok === false, actor.username]);
+  // «Правильно» also takes a doubtful post out of the queue (the admin looked: it was read right)
+  const { rowCount } = await pool.query('UPDATE tg_posts SET read_wrong = $3, checked_by = $4, checked_at = now(), doubt = CASE WHEN $3 THEN doubt ELSE NULL END WHERE handle = $1 AND post_id = $2', [handle, postId, b.ok === false, actor.username]);
   audit(actor, 'POST', `/admin/tg-posts/${handle}/${postId}/check`, { ok: b.ok !== false });
   return rowCount ? c.json({ ok: true }) : c.json({ error: 'Пост не знайдено' }, 404);
 });
@@ -547,9 +637,10 @@ tg.post('/admin/tg-sources/:handle/archive', requireAuth, requireAdmin, async (c
 /** GET /api/admin/tg-sources/:handle/stats — profit by day (the channel's results and ours), by game / market, streaks, the channel's own summaries. */
 tg.get('/admin/tg-sources/:handle/stats', requireAuth, requireAdmin, async (c) => {
   const handle = c.req.param('handle') || '';
-  const { rows } = await pool.query<{ day: string; game: string | null; market: string; odds: number | null; result: string | null; our_result: string | null }>(
-    `SELECT to_char(posted_at AT TIME ZONE 'Europe/Kyiv', 'YYYY-MM-DD') AS day, game, market, odds::float AS odds, result, our_result FROM tg_posts
-      WHERE handle = $1 AND kind = 'bet' ORDER BY posted_at`, [handle]);
+  const { rows } = await pool.query<{ day: string; dow: number; game: string | null; market: string; odds: number | null; result: string | null; our_result: string | null; tier: string | null }>(
+    `SELECT to_char(p.posted_at AT TIME ZONE 'Europe/Kyiv', 'YYYY-MM-DD') AS day, extract(isodow FROM p.posted_at AT TIME ZONE 'Europe/Kyiv')::int AS dow, p.game, p.market, p.odds::float AS odds, p.result, p.our_result,
+            (SELECT h.tier FROM matches_history h WHERE h.match_id = p.match_id LIMIT 1) AS tier FROM tg_posts p
+      WHERE p.handle = $1 AND p.kind = 'bet' ORDER BY p.posted_at`, [handle]);
   const unit = (r: string | null, o: number | null) => (!o ? 0 : r === 'Win' ? (o - 1) * 100 : r === 'Loss' ? -100 : 0);
   // profit by day, cumulative
   const byDay = new Map<string, { claimed: number; ours: number }>();
@@ -603,7 +694,26 @@ tg.get('/admin/tg-sources/:handle/stats', requireAuth, requireAdmin, async (c) =
   const months = [...mon.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([month, x]) => ({
     month, won: x.won, lost: x.lost, winrate: x.won + x.lost ? Math.round((x.won / (x.won + x.lost)) * 100) : null, roi: x.priced ? Math.round(x.profit / x.priced) : null,
     money: x.slips ? Math.round(x.money * 100) / 100 : null, slips: x.slips, moneyRoi: x.staked ? Math.round((x.money / x.staked) * 1000) / 10 : null }));
-  return c.json({ money, chase, risk, months, chart, byGame: group((r) => (r.game === 'dota2' ? 'Dota 2' : 'CS2')), byMarket: group((r) => kindOf(r.market)), streaks: { best, worst, current: cur }, summaries });
+  // «Чесність»: what the channel does with the tips that lost — deleted, edited, marked won while our score says lost, left unclosed
+  const hn = (await pool.query<{ deleted: string; edited: string; claimed: string; open: string; settled: string }>(
+    `SELECT count(*) FILTER (WHERE deleted_at IS NOT NULL AND COALESCE(our_result, result) = 'Loss') AS deleted,
+            count(*) FILTER (WHERE edited_at IS NOT NULL AND deleted_at IS NULL AND COALESCE(our_result, result) = 'Loss') AS edited,
+            count(*) FILTER (WHERE result = 'Win' AND our_result = 'Loss') AS claimed,
+            count(*) FILTER (WHERE settled_by = 'ours') AS open,
+            count(*) FILTER (WHERE COALESCE(our_result, result) IN ('Win', 'Loss')) AS settled
+       FROM tg_posts WHERE handle = $1 AND kind = 'bet'`, [handle])).rows[0];
+  const bad = Number(hn.deleted) + Number(hn.edited) + Number(hn.claimed), settled = Number(hn.settled);
+  const honesty = { deletedAfterLoss: Number(hn.deleted), editedAfterLoss: Number(hn.edited), claimedWin: Number(hn.claimed), notClosed: Number(hn.open), score: settled >= 5 ? Math.max(0, Math.round(100 - (bad / settled) * 100)) : null };
+  // «Кф проти ринку»: the tip's odds against the price just before the match
+  const cl = (await pool.query<{ n: string; avg: string | null; better: string }>(
+    `SELECT count(*) AS n, avg(odds / closing_odds - 1) AS avg, count(*) FILTER (WHERE odds > closing_odds) AS better FROM tg_posts
+      WHERE handle = $1 AND kind = 'bet' AND closing_odds > 1 AND odds > 1`, [handle])).rows[0];
+  const clv = Number(cl.n) ? { n: Number(cl.n), avg: Math.round(Number(cl.avg || 0) * 1000) / 10, better: Math.round((Number(cl.better) / Number(cl.n)) * 100) } : null;
+  const oddsBand = (o: number | null) => (!o ? 'без кф' : o < 1.5 ? 'до 1,50' : o < 2 ? '1,50 – 2,00' : '2,00 і більше');
+  const byOdds = group((r) => oddsBand(r.odds)).filter((x) => x.name !== 'без кф').sort((a, b) => ['до 1,50', '1,50 – 2,00', '2,00 і більше'].indexOf(a.name) - ['до 1,50', '1,50 – 2,00', '2,00 і більше'].indexOf(b.name));
+  const byTier = group((r) => (r.tier ? `Тір ${r.tier.toUpperCase()}` : 'Тір невідомий')).sort((a, b) => a.name.localeCompare(b.name));
+  const byWeekday = group((r) => (r.dow >= 6 ? 'Сб – Нд' : 'Пн – Пт')).sort((a, b) => b.name.localeCompare(a.name));
+  return c.json({ money, chase, risk, months, chart, byGame: group((r) => (r.game === 'dota2' ? 'Dota 2' : 'CS2')), byMarket: group((r) => kindOf(r.market)), byOdds, byTier, byWeekday, honesty, clv, streaks: { best, worst, current: cur }, summaries });
 });
 
 /** POST /api/admin/tg-sources/verify — run our check now; returns how many tips it closed and its last errors / notes. */
