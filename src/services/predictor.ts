@@ -2,12 +2,13 @@
 // (bookmakers, Polymarket, the Telegram channels' market), the verdict — «Вигідний» / «Надійний» / «Пропустити» — with the
 // risks that cut a match out, and after the match the result: calibration, ROI by verdict, the sources' weights learned from it.
 import { pool } from '../db/client';
-import { channelChances, matchChannels } from './tgConsensus';
+import { agreementVsMarket, channelChances, matchChannels } from './tgConsensus';
+import { feedMatches } from './tgVerify';
 import type { TipsGgMatch } from './matchTypes';
 import { aliasResolver } from './matchFeed';
 import { generateLogoFallback } from './createMatchesRouter';
 import { lookupDota2LocalLogoRank, lookupLocalLogoRank } from './logoStore';
-import { bestDecision, bestOf, cleanRisk, mapPlan, marketsOf, sureness, stakePct, tipMarketKey, type Market, type MapStat, type Prices, type Risk } from './predictorMarkets';
+import { bestDecision, bestOf, cleanRisk, liveChance, mapChance, mapPlan, marketsOf, sureness, stakePct, tipMarketKey, type Market, type MapStat, type Prices, type Risk } from './predictorMarkets';
 import { dotaPatch } from './archiveFeed';
 import { normalizeTeam } from '../utils/matchUtils';
 
@@ -425,10 +426,24 @@ export async function predictionsReport() {
     matchId: r.match_id, team1: r.team1, team2: r.team2, start: r.start_at, label: r.tip_label, verdict: r.tip_verdict, coeff: num(r.tip_coeff), close: num(r.close_coeff), won: r.tip_won,
   }));
   const w = await currentWeights();
+  // a match being played: its maps' score and the chance now (the map chance from our pre-match one, the maps left to win)
+  const feed = new Map(feedMatches().map((m) => [m.id, m]));
+  const liveOf = (r: { match_id: string; p1: string; match_type: string | null }) => {
+    const f = feed.get(r.match_id);
+    if (!f || f.status !== 'live' || f.score1 == null || f.score2 == null) return null;
+    const n = bestOf(r.match_type), need = Math.ceil(n / 2), q = mapChance(Number(r.p1), n);
+    return { score1: f.score1, score2: f.score2, map: f.score1 + f.score2 + 1, p1: n <= 2 ? Number(r.p1) : Math.round(liveChance(q, need - f.score1, need - f.score2) * 1000) / 1000 };
+  };
+  const tgVsMarket = await agreementVsMarket().catch(() => null);
+  let bT = 0, bM = 0, nT = 0;
+  for (const r of (await pool.query<{ tg_p1: string; market_p1: string; winner: number }>(`SELECT tg_p1, market_p1, winner FROM predictions WHERE winner IS NOT NULL AND tg_p1 IS NOT NULL AND market_p1 IS NOT NULL`).catch(() => ({ rows: [] as never[] }))).rows) {
+    const y = r.winner === 1 ? 1 : 0; bT += (Number(r.tg_p1) - y) ** 2; bM += (Number(r.market_p1) - y) ** 2; nT++;
+  }
   return {
     upcoming: up.map((r) => {
       const over = r.verdict === 'value' && !keep.has(r.match_id);
       return {
+        live: liveOf(r),
         matchId: r.match_id, game: r.game, team1: r.team1, team2: r.team2, start: r.start_at, type: r.match_type, tier: r.tier, tournament: r.tournament,
         logo1: logoOf(r.team1, r.game), logo2: logoOf(r.team2, r.game),
         p1: num(r.p1), firstP1: num(r.first_p1), elo: num(r.elo_p1), rank: num(r.rank_p1), priceSrc: r.price_src, market: num(r.market_p1), pm: num(r.pm_p1), tg: num(r.tg_p1),
@@ -446,6 +461,8 @@ export async function predictionsReport() {
     clv: clv.n ? { n: clv.n, better: Math.round((clv.better / clv.n) * 100), avg: Math.round((clv.sum / clv.n) * 1000) / 10 } : null,
     misses, last, risk,
     weights: w.w, learned: w.learned,
+    // the Telegram channels as a source: their agreement against the market, their chance's Brier against the market's (same matches)
+    channels: { agreement: tgVsMarket, brier: nT ? { n: nT, tg: Math.round((bT / nT) * 1000) / 1000, market: Math.round((bM / nT) * 1000) / 1000 } : null, weight: w.w.tg },
   };
 }
 

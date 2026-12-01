@@ -12,6 +12,7 @@ import { pauseInfo, recordFailure, recordSuccess } from './circuitBreaker';
 import { isNight } from './nightMode';
 import { isTbd, normalizeTeam } from '../utils/matchUtils';
 import { seenCount, seenElsewhere } from './teamNames';
+import { upsertMatchHistory } from './matchHistoryService';
 
 export const PANDASCORE_PARSER = 'pandascore';
 const BASE = 'https://api.pandascore.co';
@@ -313,4 +314,46 @@ export function __setPandaScoreCache(lists: Partial<Record<Game, Partial<Record<
   for (const g of ['cs2', 'dota2'] as Game[]) Object.assign(l[g], lists[g] || {});
   cache = { at: Date.now(), failedAt: 0, calls: { hour: 0, n: 0 }, lists: l };
   hydrated = true;
+}
+
+/** Telegram tips on a PandaScore match (CCT, small leagues) still open 2 h after the post: the match read by its id —
+ *  when it is over, its series score goes to the history and each map's winner to the map table, so our check settles the tips.
+ *  Up to 10 matches a pass, inside the hourly budget. */
+export async function psSettleOpen(): Promise<number> {
+  if (!pandascoreEnabled()) return 0;
+  await hydrate();
+  const { rows } = await pool.query<{ match_id: string; game: string | null }>(
+    `SELECT match_id, max(game) AS game FROM (
+        SELECT match_id, game FROM tg_posts WHERE kind = 'bet' AND our_result IS NULL AND match_id LIKE 'ps-%' AND posted_at BETWEEN now() - interval '4 days' AND now() - interval '2 hours'
+        UNION ALL SELECT match_id, game FROM my_bets WHERE result IS NULL AND match_id LIKE 'ps-%' AND start_at < now() - interval '2 hours') x
+      WHERE NOT EXISTS (SELECT 1 FROM matches_history h WHERE h.match_id = x.match_id AND h.status = 'finished') GROUP BY match_id LIMIT 10`).catch(() => ({ rows: [] as never[] }));
+  let n = 0;
+  for (const r of rows) {
+    const now = Date.now();
+    cache.recent = (cache.recent || []).filter((t) => now - t < H);
+    if (cache.recent.length >= 900) break;
+    cache.recent.push(now);
+    const id = r.match_id.slice(3);
+    if (!/^\d+$/.test(id)) continue;
+    let m: PsMatch | null = null;
+    try {
+      const res = await fetch(`${BASE}/matches/${id}`, { headers: { authorization: `Bearer ${process.env.PANDASCORE_API_KEY}`, accept: 'application/json' }, signal: AbortSignal.timeout(20_000) });
+      m = res.ok ? await res.json() as PsMatch : null;
+    } catch { m = null; }
+    if (!m || m.status !== 'finished') continue;
+    const a = m.opponents?.[0]?.opponent, b = m.opponents?.[1]?.opponent, at = m.begin_at || m.scheduled_at;
+    if (!a?.name || !b?.name || !at) continue;
+    const sc = (tid: number) => (m!.results || []).find((x) => x.team_id === tid)?.score ?? null;
+    const s1 = sc(a.id), s2 = sc(b.id);
+    const date = new Date(at).toISOString().slice(0, 10), game: Game = r.game === 'dota2' ? 'dota2' : 'cs2';
+    const w = psMapWinners(m);
+    if (w.length) await recordMaps(game, date, a.name, b.name, w, 'pandascore');
+    if (s1 == null || s2 == null) continue;
+    const tier = TIER[String(m.tournament?.tier || '').toLowerCase()] ?? null;
+    await upsertMatchHistory({ id: r.match_id, game, team1: a.name, team2: b.name, date, score1: s1, score2: s2, status: 'finished',
+      tournament: [m.league?.name, m.serie?.full_name || m.serie?.name].filter(Boolean).join(' ').slice(0, 500), matchType: m.number_of_games ? `BO${m.number_of_games}` : '', tier, startAt: new Date(at) }).catch((e) => console.warn('[pandascore] history:', (e as Error).message));
+    n++;
+  }
+  if (n) save();
+  return n;
 }

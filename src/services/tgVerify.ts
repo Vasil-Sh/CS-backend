@@ -12,7 +12,7 @@ import { shortFor } from '../utils/teamAbbrev';
 import { ownMark } from './tgPostParser';
 
 type Res = 'Win' | 'Loss';
-export interface FeedMatch { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; status: string; score1: number | null; score2: number | null; maps?: { score1: number | null; score2: number | null }[]; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null; type?: string | null }
+export interface FeedMatch { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; status: string; score1: number | null; score2: number | null; maps?: { score1: number | null; score2: number | null }[]; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null; type?: string | null; tier?: string | null }
 
 /** Today's / tomorrow's / live matches of our feed (the caches the matches screen reads). */
 /** Not finished 12 h after its start: the feed lost it — not «live» any more (its result comes from the history). */
@@ -23,8 +23,8 @@ export function feedMatches(): FeedMatch[] {
     const f = join(process.cwd(), '.cache', `${game}_matches.json`);
     try {
       if (!existsSync(f)) continue;
-      const data = JSON.parse(readFileSync(f, 'utf8')).data as { id: string; nameTeam1: string; nameTeam2: string; startDate?: string | null; date: string; status?: string; score1?: number | null; score2?: number | null; maps?: FeedMatch['maps']; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null; type?: string | null }[];
-      for (const m of data || []) if (m?.id && m.nameTeam1 && m.nameTeam2) out.push({ id: String(m.id), game, team1: m.nameTeam1, team2: m.nameTeam2, start: m.startDate || `${m.date}T12:00:00Z`, status: stale(m) ? 'stale' : m.status || 'upcoming', score1: m.score1 ?? null, score2: m.score2 ?? null, maps: m.maps, coeff1: m.coeff1 ?? null, coeff2: m.coeff2 ?? null, matchPage: m.matchPage ?? null, tournamentPage: m.tournamentPage ?? null, type: m.type ?? null });
+      const data = JSON.parse(readFileSync(f, 'utf8')).data as { id: string; nameTeam1: string; nameTeam2: string; startDate?: string | null; date: string; status?: string; score1?: number | null; score2?: number | null; maps?: FeedMatch['maps']; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null; type?: string | null; tier?: string | null }[];
+      for (const m of data || []) if (m?.id && m.nameTeam1 && m.nameTeam2) out.push({ id: String(m.id), game, team1: m.nameTeam1, team2: m.nameTeam2, start: m.startDate || `${m.date}T12:00:00Z`, status: stale(m) ? 'stale' : m.status || 'upcoming', score1: m.score1 ?? null, score2: m.score2 ?? null, maps: m.maps, coeff1: m.coeff1 ?? null, coeff2: m.coeff2 ?? null, matchPage: m.matchPage ?? null, tournamentPage: m.tournamentPage ?? null, type: m.type ?? null, tier: m.tier ?? null });
     } catch { /* skipped */ }
   }
   return out;
@@ -334,6 +334,12 @@ export async function verifyTips(): Promise<number> {
     try { n += await verifyOne(r); } catch (e) { verifyErrors.push(`${r.handle}/${r.post_id}: ${(e as Error).message}`); if (verifyErrors.length > 20) verifyErrors.shift(); }
   }
   await learnMarks().catch((e) => console.warn('[tg] learn marks:', (e as Error).message));
+  // the tournament's tier of the tips that have none: the feed's, else the predictor's, else the history's
+  const tiered = feedMatches().filter((m) => m.tier);
+  if (tiered.length) await pool.query(`UPDATE tg_posts p SET tier = f.tier FROM unnest($1::text[], $2::text[]) AS f(id, tier) WHERE p.match_id = f.id AND p.tier IS NULL`,
+    [tiered.map((m) => m.id), tiered.map((m) => String(m.tier).slice(0, 2))]).catch(() => {});
+  await pool.query(`UPDATE tg_posts p SET tier = COALESCE((SELECT pr.tier FROM predictions pr WHERE pr.match_id = p.match_id), (SELECT h.tier FROM matches_history h WHERE h.match_id = p.match_id))
+      WHERE p.kind = 'bet' AND p.tier IS NULL AND p.match_id IS NOT NULL AND p.posted_at > now() - interval '120 days'`).catch((e) => console.warn('[tg] tier:', (e as Error).message));
   // a channel that marks only its won tips (✔️): a tip still unmarked 10 h after the post, with no result of ours, lost
   await pool.query(`UPDATE tg_posts p SET result = 'Loss', settled_by = 'mark' FROM tg_channels c
       WHERE c.handle = p.handle AND c.rules->>'marks' = 'wins' AND p.kind = 'bet' AND p.result IS NULL AND p.fixed_by IS NULL

@@ -48,11 +48,14 @@ export async function channelChances(ms: { id: string; team1: string; team2: str
   const out = new Map<string, { p1: number; n: number }>();
   if (!ms.length) return out;
   const skills = await channelSkills();
-  const { rows } = await pool.query<{ handle: string; match_id: string; pick: string | null }>(
-    `SELECT DISTINCT ON (handle, match_id) handle, match_id, pick FROM tg_posts WHERE kind = 'bet' AND match_id = ANY($1) AND posted_at > now() - interval '3 days'
-      ORDER BY handle, match_id, posted_at`, [ms.map((m) => m.id)]).catch(() => ({ rows: [] as never[] }));
+  const { rows } = await pool.query<{ handle: string; match_id: string; pick: string | null; market: string; copy: boolean }>(
+    `SELECT DISTINCT ON (a.handle, a.match_id) a.handle, a.match_id, a.pick, a.market,
+            EXISTS (SELECT 1 FROM tg_posts b WHERE b.match_id = a.match_id AND b.market = a.market AND lower(COALESCE(b.pick, '')) = lower(COALESCE(a.pick, ''))
+              AND b.handle <> a.handle AND b.kind = 'bet' AND b.posted_at < a.posted_at - interval '1 minute') AS copy
+       FROM tg_posts a WHERE a.kind = 'bet' AND a.match_id = ANY($1) AND a.posted_at > now() - interval '3 days' ORDER BY a.handle, a.match_id, a.posted_at`, [ms.map((m) => m.id)]).catch(() => ({ rows: [] as never[] }));
   for (const m of ms) {
-    const votes = rows.filter((r) => r.match_id === m.id && isGood(skills.get(r.handle))).map((r) => ({ side: sideOf(r.pick, m.team1, m.team2), s: skills.get(r.handle)! }))
+    // the same bet posted later by another channel is a copy: only the first one votes
+    const votes = rows.filter((r) => r.match_id === m.id && !r.copy && isGood(skills.get(r.handle))).map((r) => ({ side: sideOf(r.pick, m.team1, m.team2), s: skills.get(r.handle)! }))
       .filter((v): v is { side: 1 | 2; s: Skill } => v.side === 1 || v.side === 2).map((v) => ({ side: v.side, won: v.s.won, n: v.s.n }));
     const p1 = picksChance(votes);
     if (p1 != null) out.set(m.id, { p1, n: votes.length });
@@ -103,4 +106,38 @@ export async function matchChannels(matchId: string, team1: string, team2: strin
   }).sort((a, b) => Number(b.good) - Number(a.good) || (b.roi ?? -999) - (a.roi ?? -999));
   const ag = agreement(list.filter((x) => x.good && x.side).map((x) => x.side as 1 | 2));
   return { channels: list, agreement: ag ? { ...ag, rate: await agreementRate() } : null };
+}
+
+/** «Збіг каналів проти ринку»: settled matches where the good channels agreed — how often their side won, and what the market gave that side (the predictor's market chance). */
+export async function agreementVsMarket(): Promise<{ n: number; won: number; market: number | null } | null> {
+  const skills = await channelSkills();
+  const { rows } = await pool.query<{ handle: string; match_id: string; team1: string; team2: string; pick: string | null; winner: number; market_p1: string | null }>(
+    `SELECT DISTINCT ON (t.handle, t.match_id) t.handle, t.match_id, t.team1, t.team2, t.pick, p.winner, p.market_p1 FROM tg_posts t JOIN predictions p ON p.match_id = t.match_id
+      WHERE t.kind = 'bet' AND p.winner IS NOT NULL AND t.posted_at < p.start_at + interval '30 minutes' ORDER BY t.handle, t.match_id, t.posted_at`).catch(() => ({ rows: [] as never[] }));
+  const by = new Map<string, typeof rows>();
+  for (const r of rows) if (isGood(skills.get(r.handle))) (by.get(r.match_id) || by.set(r.match_id, []).get(r.match_id)!).push(r);
+  let n = 0, won = 0, mSum = 0, mN = 0;
+  for (const list of by.values()) {
+    const ag = agreement(list.map((r) => sideOf(r.pick, r.team1, r.team2)).filter((s): s is 1 | 2 => s === 1 || s === 2));
+    if (!ag) continue;
+    n++; if (list[0].winner === ag.side) won++;
+    if (list[0].market_p1 != null) { const m = Number(list[0].market_p1); mSum += ag.side === 1 ? m : 1 - m; mN++; }
+  }
+  return n ? { n, won, market: mN ? Math.round((mSum / mN) * 100) / 100 : null } : null;
+}
+
+/** «Хто в кого копіює»: pairs of channels where one posts the same bet (match, market, side) later than the other (1 min – 2 days),
+ *  3+ times: how many, how much later on average, what share of the copier's tips. The «sources» — channels copied, never copying. */
+export async function copyEdges() {
+  const { rows } = await pool.query<{ copier: string; src: string; n: string; mins: string; total: string; ct: string | null; st: string | null }>(
+    `SELECT a.handle AS copier, b.handle AS src, count(DISTINCT a.post_id) AS n, avg(extract(epoch FROM a.posted_at - b.posted_at) / 60) AS mins,
+            (SELECT count(*) FROM tg_posts t WHERE t.handle = a.handle AND t.kind = 'bet') AS total, max(ca.title) AS ct, max(cb.title) AS st
+       FROM tg_posts a JOIN tg_posts b ON b.match_id = a.match_id AND b.market = a.market AND lower(COALESCE(b.pick, '')) = lower(COALESCE(a.pick, '')) AND b.handle <> a.handle
+        AND b.kind = 'bet' AND b.posted_at < a.posted_at - interval '1 minute' AND b.posted_at > a.posted_at - interval '2 days'
+       LEFT JOIN tg_channels ca ON ca.handle = a.handle LEFT JOIN tg_channels cb ON cb.handle = b.handle
+      WHERE a.kind = 'bet' AND a.match_id NOT LIKE 'tg:express%' GROUP BY a.handle, b.handle HAVING count(DISTINCT a.post_id) >= 3 ORDER BY n DESC`).catch(() => ({ rows: [] as never[] }));
+  const edges = rows.map((r) => ({ copier: r.copier, copierTitle: r.ct || r.copier, src: r.src, srcTitle: r.st || r.src, n: Number(r.n), mins: Math.round(Number(r.mins)), share: Number(r.total) ? Math.round((Number(r.n) / Number(r.total)) * 100) : 0 }));
+  const copiers = new Set(edges.map((e) => e.copier));
+  const sources = [...new Set(edges.map((e) => e.src))].filter((h) => !copiers.has(h)).map((h) => ({ handle: h, title: edges.find((e) => e.src === h)!.srcTitle, for: new Set(edges.filter((e) => e.src === h).map((e) => e.copier)).size }));
+  return { edges, sources, copiers: [...copiers].map((h) => ({ handle: h, title: edges.find((e) => e.copier === h)!.copierTitle })) };
 }

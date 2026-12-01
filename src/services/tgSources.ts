@@ -7,6 +7,8 @@ import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { pool } from '../db/client';
 import { cleanHandle, validHandle } from './telegramAvatar';
+import { tipMarketKey } from './predictorMarkets';
+import { psSettleOpen } from './pandascoreFeed';
 import { ownMark, parseTgPage, parseTgPost, resultMark, type TgCandidate, type TgParsed, type TgRules } from './tgPostParser';
 import { teamKey } from './matchFeed';
 import { isNight } from './nightMode';
@@ -819,6 +821,7 @@ export async function tgCycle(): Promise<void> {
       await collectChannel(r.handle, cands).catch((e) => console.warn(`[tg] ${r.handle}:`, (e as Error).message));
       await new Promise((ok) => setTimeout(ok, GAP_MS * (tme.limitedCount ? 3 : 1))); // after a limit, slower between channels
     }
+    await psSettleOpen().catch((e) => console.warn('[tg] pandascore:', (e as Error).message));
     await settleTgTips().catch(() => {});
     await recordClosingOdds().catch((e) => console.warn('[tg] closing odds:', (e as Error).message));
     await tidyOld().catch(() => {});
@@ -826,17 +829,28 @@ export async function tgCycle(): Promise<void> {
   } finally { running = false; await closeOcr(); }
 }
 
-/** The closing odds of a tip's match: while the match is still ahead, the feed's current price for the pick is kept (each pass);
- *  once it starts, the last one stays — the price just before the start, for CLV. Match winner only (the feed has its odds). */
+/** The closing odds of a tip's match: while the match is still ahead, the current price of the tip's own bet is kept (each pass);
+ *  once it starts, the last one stays — the price just before the start, for CLV. The match winner from the feed's bookmakers;
+ *  every other bet (handicaps, totals, a map, 2:0) — and the match winner the feed has no price for — from the predictor's
+ *  prices of the match (OddsPapi, Polymarket, the channels' median). */
 export async function recordClosingOdds(): Promise<number> {
-  const ahead = feedMatches().filter((m) => m.status === 'upcoming' && (m.coeff1 || m.coeff2) && Date.parse(m.start) - Date.now() < 36 * 3_600_000);
+  const ahead = feedMatches().filter((m) => m.status === 'upcoming' && Date.parse(m.start) - Date.now() < 36 * 3_600_000 && Date.parse(m.start) > Date.now());
   if (!ahead.length) return 0;
-  const { rows } = await pool.query<{ handle: string; post_id: number; match_id: string; pick: string | null }>(
-    `SELECT handle, post_id, match_id, pick FROM tg_posts WHERE kind = 'bet' AND market = 'Match Winner' AND match_id = ANY($1::text[])`, [ahead.map((m) => m.id)]);
+  const ids = ahead.map((m) => m.id);
+  const { rows } = await pool.query<{ handle: string; post_id: number; match_id: string; market: string; pick: string | null }>(
+    `SELECT handle, post_id, match_id, market, pick FROM tg_posts WHERE kind = 'bet' AND match_id = ANY($1::text[])`, [ids]);
+  if (!rows.length) return 0;
+  const priced = new Map((await pool.query<{ match_id: string; markets: { key: string; c: number | null }[] | null }>(
+    'SELECT match_id, markets FROM predictions WHERE match_id = ANY($1::text[])', [ids]).catch(() => ({ rows: [] as never[] }))).rows.map((r) => [r.match_id, r.markets || []]));
   let n = 0;
   for (const r of rows) {
     const m = ahead.find((x) => x.id === r.match_id);
-    const c = m && r.pick ? (sameName(r.pick, m.team1) ? m.coeff1 : sameName(r.pick, m.team2) ? m.coeff2 : null) : null;
+    if (!m) continue;
+    let c = r.market === 'Match Winner' && r.pick ? (sameName(r.pick, m.team1) ? m.coeff1 : sameName(r.pick, m.team2) ? m.coeff2 : null) : null;
+    if (!c) {
+      const key = tipMarketKey(r.market, r.pick || '', m.team1, m.team2, (a, b) => sameName(a, b));
+      c = key ? priced.get(r.match_id)?.find((x) => x.key === key)?.c ?? null : null;
+    }
     if (!c || c <= 1) continue;
     await pool.query('UPDATE tg_posts SET closing_odds = $3 WHERE handle = $1 AND post_id = $2', [r.handle, r.post_id, c]);
     n++;

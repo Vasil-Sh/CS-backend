@@ -12,6 +12,7 @@ import { chaseOf, honestyOf, stakeRiskOf } from '../services/tgHonesty';
 import { goldenRun, lastGolden, learnFromFix, runGolden } from '../services/tgLearn';
 import { diag, explainTip, feedMatches, sameName, verifyErrors, verifyTips } from '../services/tgVerify';
 import type { AiTip } from '../services/tgAi';
+import { channelSkills, copyEdges, GOOD_MIN, isGood } from '../services/tgConsensus';
 import type { TgCandidate } from '../services/tgPostParser';
 
 /** «Telegram-джерела» in the admin: channels we read, their posts, the queue of posts we did not understand. */
@@ -132,6 +133,15 @@ tg.get('/admin/tg-sources', requireAuth, requireAdmin, async (c) => {
     const better = rs.reduce((x, r) => x + Number(r.clv_better || 0), 0), oN = rs.reduce((x, r) => x + Number(r.odds_n || 0), 0), oSum = rs.reduce((x, r) => x + Number(r.odds_sum || 0), 0);
     return { clv: clvN ? { avg: Math.round((clvSum / clvN) * 1000) / 10, n: clvN, better: Math.round((better / clvN) * 100) } : null, avgOdds: oN ? Math.round((oSum / oN) * 100) / 100 : null, best: kinds[0] ?? null, worst: kinds.length > 1 ? kinds[kinds.length - 1] : null, copies: cp && Number(cp.n) >= 3 ? { from: cp.src, n: Number(cp.n) } : null };
   };
+  // whether the channel's tips go into the predictor's chance (20+ settled, ROI > 0) — and why not; a weak one (−20 % on 50+, CLV < 0) is cut out on its own
+  const skills = await channelSkills();
+  const predictorOf = (h: string) => {
+    const k = skills.get(h);
+    if (isGood(k)) return { on: true, why: null };
+    if (!k || k.n < GOOD_MIN) return { on: false, why: `мало прогнозів (${k?.n ?? 0} з ${GOOD_MIN})` };
+    if (k.n >= 50 && (k.roi ?? 0) < -20 && (k.clv ?? 0) < 0) return { on: false, weak: true, why: `ROI ${k.roi}% на ${k.n} прогнозах і CLV ${k.clv}% — вимкнено з шансу` };
+    return { on: false, why: `ROI ${k.roi ?? 0}% — потрібен плюс` };
+  };
   const agg = new Map(all.rows.map((r) => [r.handle, r]));
   const rereading = new Map(again.rows.map((r) => [r.handle, Number(r.n)]));
   const r2 = (x: string | null) => Math.round(Number(x || 0) * 100) / 100;
@@ -178,7 +188,7 @@ tg.get('/admin/tg-sources', requireAuth, requireAdmin, async (c) => {
       posts7d: wk.length, tips7d: tips, unknown7d: unk, recognized: tips + unk ? Math.round((tips / (tips + unk)) * 100) : null,
       settled: settled.length, wins, winrate: settled.length ? Math.round((wins / settled.length) * 100) : null,
       roi: priced.length ? Math.round((profit / priced.length) * 100) : null, pending: ps.filter((p) => p.kind === 'bet' && !p.result).length,
-      users, skill: skillOf(ch.handle), currency: ((ch as { profile?: { currency?: string } }).profile?.currency) || null, bookmakers: Object.entries(((ch as { profile?: { bookmakers?: Record<string, number> } }).profile?.bookmakers) || {}).sort((x, y) => y[1] - x[1]).slice(0, 4).map(([k]) => k), rereading: rereading.get(ch.handle) || 0, money: moneyOf(ch.handle), daysDetail: days.map((d) => dayOf(ch.handle, d)), progress: progress.get(ch.handle) || null,
+      users, skill: skillOf(ch.handle), predictor: predictorOf(ch.handle), currency: ((ch as { profile?: { currency?: string } }).profile?.currency) || null, bookmakers: Object.entries(((ch as { profile?: { bookmakers?: Record<string, number> } }).profile?.bookmakers) || {}).sort((x, y) => y[1] - x[1]).slice(0, 4).map(([k]) => k), rereading: rereading.get(ch.handle) || 0, money: moneyOf(ch.handle), daysDetail: days.map((d) => dayOf(ch.handle, d)), progress: progress.get(ch.handle) || null,
       all: { posts: n(a?.total), tips: tipsAll, unknown: unkAll, other: n(a?.other), repeats: n(a?.repeats), won: wonAll, lost: lostAll, pending: n(a?.pending),
         recognized: tipsAll + unkAll ? Math.round((tipsAll / (tipsAll + unkAll)) * 100) : null, winrate: wonAll + lostAll ? Math.round((wonAll / (wonAll + lostAll)) * 100) : null,
         profit: pricedAll ? profitAll : null, roi: pricedAll ? Math.round(profitAll / pricedAll) : null, firstAt: a?.first_at ?? null,
@@ -639,7 +649,7 @@ tg.get('/admin/tg-sources/:handle/stats', requireAuth, requireAdmin, async (c) =
   const handle = c.req.param('handle') || '';
   const { rows } = await pool.query<{ day: string; dow: number; game: string | null; market: string; odds: number | null; result: string | null; our_result: string | null; tier: string | null }>(
     `SELECT to_char(p.posted_at AT TIME ZONE 'Europe/Kyiv', 'YYYY-MM-DD') AS day, extract(isodow FROM p.posted_at AT TIME ZONE 'Europe/Kyiv')::int AS dow, p.game, p.market, p.odds::float AS odds, p.result, p.our_result,
-            (SELECT h.tier FROM matches_history h WHERE h.match_id = p.match_id LIMIT 1) AS tier FROM tg_posts p
+            COALESCE(p.tier, (SELECT h.tier FROM matches_history h WHERE h.match_id = p.match_id LIMIT 1)) AS tier FROM tg_posts p
       WHERE p.handle = $1 AND p.kind = 'bet' ORDER BY p.posted_at`, [handle]);
   const unit = (r: string | null, o: number | null) => (!o ? 0 : r === 'Win' ? (o - 1) * 100 : r === 'Loss' ? -100 : 0);
   // profit by day, cumulative
@@ -714,8 +724,23 @@ tg.get('/admin/tg-sources/:handle/stats', requireAuth, requireAdmin, async (c) =
   const TIERS = ['Тір S', 'Тір A', 'Тір B', 'Тір C', 'Тір D', 'Тір невідомий'];
   const byTier = group((r) => (r.tier ? `Тір ${r.tier.toUpperCase()}` : 'Тір невідомий')).sort((a, b) => TIERS.indexOf(a.name) - TIERS.indexOf(b.name));
   const byWeekday = group((r) => (r.dow >= 6 ? 'Сб – Нд' : 'Пн – Пт')).sort((a, b) => b.name.localeCompare(a.name));
-  return c.json({ money, chase, risk, months, chart, byGame: group((r) => (r.game === 'dota2' ? 'Dota 2' : 'CS2')), byMarket: group((r) => kindOf(r.market)), byOdds, byTier, byWeekday, honesty, clv, streaks: { best, worst, current: cur }, summaries });
+  // «Профіль каналу»: when it posts (Kyiv hours), its usual stake, the losses on risky odds (2.5+) and the ROI without them
+  const hrs = (await pool.query<{ h: number; n: string }>(`SELECT extract(hour FROM posted_at AT TIME ZONE 'Europe/Kyiv')::int AS h, count(*) AS n FROM tg_posts WHERE handle = $1 AND kind = 'bet' GROUP BY 1`, [handle])).rows;
+  const hours = Array.from({ length: 24 }, (_, h) => Number(hrs.find((x) => x.h === h)?.n || 0));
+  const settledRows = rows.filter((r) => (r.our_result ?? r.result) === 'Win' || (r.our_result ?? r.result) === 'Loss');
+  const risky = settledRows.filter((r) => (r.odds ?? 0) >= 2.5), safe = settledRows.filter((r) => r.odds && r.odds < 2.5);
+  const roiOf = (xs: typeof rows) => { const pr = xs.filter((r) => r.odds); return pr.length ? Math.round(pr.reduce((x, r) => x + unit(r.our_result ?? r.result, r.odds), 0) / pr.length) : null; };
+  const stakes = cm.map((r) => r.stake).sort((a, b) => a - b);
+  const profile = {
+    hours, usualStake: stakes.length >= 3 ? stakes[Math.floor(stakes.length / 2)] : null, biggestStake: stakes.length ? stakes[stakes.length - 1] : null, currency: mainCur || null,
+    risky: { n: risky.length, won: risky.filter((r) => (r.our_result ?? r.result) === 'Win').length, losses: settledRows.filter((r) => (r.our_result ?? r.result) === 'Loss').length,
+      riskyLosses: risky.filter((r) => (r.our_result ?? r.result) === 'Loss').length, roiWithout: risky.length ? roiOf(safe) : null },
+  };
+  return c.json({ profile, money, chase, risk, months, chart, byGame: group((r) => (r.game === 'dota2' ? 'Dota 2' : 'CS2')), byMarket: group((r) => kindOf(r.market)), byOdds, byTier, byWeekday, honesty, clv, streaks: { best, worst, current: cur }, summaries });
 });
+
+/** GET /api/admin/tg-sources/copies — who copies whom: the same bet (match, market, side) posted later by another channel (≤ 2 days). */
+tg.get('/admin/tg-sources/copies', requireAuth, requireAdmin, async (c) => c.json(await copyEdges()));
 
 /** POST /api/admin/tg-sources/verify — run our check now; returns how many tips it closed and its last errors / notes. */
 tg.post('/admin/tg-sources/verify', requireAuth, requireAdmin, async (c) => {

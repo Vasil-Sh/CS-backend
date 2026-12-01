@@ -3,6 +3,7 @@ import { requireAuth, requireAdmin } from '../middleware/auth';
 import { pool } from '../db/client';
 import { getRisk, predictionDetail, predictionsReport, setRisk } from '../services/predictor';
 import { archiveStatus, refreshArchive } from '../services/archiveFeed';
+import { addMyBet, deleteMyBet, myBetsReport } from '../services/myBets';
 
 const pr = new Hono();
 
@@ -29,6 +30,34 @@ pr.get('/admin/predictions/archive', requireAuth, requireAdmin, async (c) => c.j
 /** POST /api/admin/predictions/archive — run the loaders now (each keeps its own gentle pace). */
 pr.post('/admin/predictions/archive', requireAuth, requireAdmin, async (c) => {
   void refreshArchive(true).catch(() => {});
+  return c.json({ ok: true });
+});
+
+const audit = (c: { get: (k: 'user') => unknown }, action: string, target: string, details: unknown) => {
+  const u = c.get('user') as { userId: number; username: string };
+  void pool.query(`INSERT INTO admin_audit_log(actor_id, actor_name, action, target, details, status) VALUES($1,$2,$3,$4,$5,'success')`, [u.userId, u.username, action, target, JSON.stringify(details)])
+    .catch((e) => console.warn('[predictions] audit failed:', (e as Error).message));
+};
+/** GET /api/admin/my-bets — «Мої ставки»: the bets, the bank, ROI, CLV, the advised ones against the others. */
+pr.get('/admin/my-bets', requireAuth, requireAdmin, async (c) => {
+  try { return c.json(await myBetsReport()); } catch (e) { return c.json({ error: (e as Error).message }, 500); }
+});
+/** POST /api/admin/my-bets {matchId, key, odds, stake} — «Я поставив». */
+pr.post('/admin/my-bets', requireAuth, requireAdmin, async (c) => {
+  const b = await c.req.json().catch(() => null) as { matchId?: string; key?: string; odds?: number; stake?: number } | null;
+  if (!b?.matchId || !b.key) return c.json({ error: 'Порожній запит' }, 400);
+  try {
+    const u = c.get('user') as { username: string };
+    const bet = await addMyBet({ matchId: String(b.matchId), key: String(b.key), odds: Number(b.odds), stake: Number(b.stake) }, u.username);
+    audit(c, 'POST', '/admin/my-bets', bet);
+    return c.json(bet);
+  } catch (e) { return c.json({ error: (e as Error).message }, 400); }
+});
+/** DELETE /api/admin/my-bets/:id */
+pr.delete('/admin/my-bets/:id', requireAuth, requireAdmin, async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!(await deleteMyBet(id))) return c.json({ error: 'Ставки немає' }, 404);
+  audit(c, 'DELETE', `/admin/my-bets/${id}`, {});
   return c.json({ ok: true });
 });
 

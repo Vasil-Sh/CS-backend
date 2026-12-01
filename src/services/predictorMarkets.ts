@@ -29,6 +29,16 @@ export function seriesChance(q: number, n: number): number {
   return p;
 }
 
+/** The series chance while it is played: team 1 still needs `need1` maps, team 2 `need2`, each map won with q. */
+export function liveChance(q: number, need1: number, need2: number): number {
+  if (need1 <= 0) return 1;
+  if (need2 <= 0) return 0;
+  // team 1 takes need1 maps before team 2 takes need2: Σ C(need1−1+k, k) q^need1 (1−q)^k, k < need2
+  let p = 0, c = 1;
+  for (let k = 0; k < need2; k++) { if (k > 0) c = (c * (need1 - 1 + k)) / k; p += c * q ** need1 * (1 - q) ** k; }
+  return p;
+}
+
 /** The map chance that gives the series chance p (bisection). */
 export function mapChance(p: number, n: number): number {
   if (n <= 2) return clamp01(p); // BO1; BO2 can end 1:1, its «win» is not a series — the map chance is taken as the match's

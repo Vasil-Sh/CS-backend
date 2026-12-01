@@ -163,3 +163,13 @@ describe('maps: the likely veto', () => {
     expect(withMap.sub).toBe('карта 1 · ймовірно Mirage');
   });
 });
+
+import { liveChance, seriesChance } from './predictorMarkets';
+describe('the chance while the series is played', () => {
+  it('before the first map it is the series chance', () => expect(liveChance(0.6, 2, 2)).toBeCloseTo(seriesChance(0.6, 3), 6));
+  it('1:0 in a BO3 at 50 % a map → 75 %', () => expect(liveChance(0.5, 1, 2)).toBeCloseTo(0.75, 6));
+  it('0:1 in a BO3 at 50 % → 25 %; won / lost series', () => {
+    expect(liveChance(0.5, 2, 1)).toBeCloseTo(0.25, 6);
+    expect(liveChance(0.5, 0, 1)).toBe(1); expect(liveChance(0.5, 1, 0)).toBe(0);
+  });
+});
