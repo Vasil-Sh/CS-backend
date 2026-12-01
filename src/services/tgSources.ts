@@ -355,8 +355,8 @@ async function prereadTexts(ctx: Ctx, posts: PagePost[]): Promise<void> {
 const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 /** A channel often posts the same tip twice (a repost, a reply with the same ticket): the later one is «Повтор», so stats count it once. */
 async function repeatOf(handle: string, post: PagePost, p: TgParsed, slip?: Slip | null, slipId?: string | null): Promise<TgParsed> {
-  const prev = await pool.query<{ post_id: number; text: string; kind: string; match_id: string | null; market: string | null; pick: string | null; reason: string | null; odds: string | null; slip_id: string | null }>(
-    `SELECT post_id, text, kind, match_id, market, pick, reason, odds, slip_id FROM tg_posts WHERE handle = $1 AND post_id < $2 AND posted_at > $3::timestamptz - interval '2 days' AND (reason IS DISTINCT FROM 'Повтор') ORDER BY post_id DESC LIMIT 30`,
+  const prev = await pool.query<{ post_id: number; text: string; kind: string; match_id: string | null; market: string | null; pick: string | null; reason: string | null; odds: string | null; slip_id: string | null; stake: string | null }>(
+    `SELECT post_id, text, kind, match_id, market, pick, reason, odds, slip_id, stake FROM tg_posts WHERE handle = $1 AND post_id < $2 AND posted_at > $3::timestamptz - interval '2 days' AND (reason IS DISTINCT FROM 'Повтор') ORDER BY post_id DESC LIMIT 30`,
     [handle, post.id, post.at]);
   const t = norm(post.text);
   const same = prev.rows.find((r) => {
@@ -373,10 +373,19 @@ async function repeatOf(handle: string, post: PagePost, p: TgParsed, slip?: Slip
       const samePick = !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a))));
       return samePick && p.odds != null && r.odds != null && Math.abs(Number(r.odds) - p.odds) < 0.015;
     }
+    // a slip we could not tie to a match, but the same money at the same odds as a tip of the channel: that tip posted again
+    if (p.kind === 'unknown' && p.odds != null && slip?.stake && r.kind === 'bet' && r.odds != null && r.stake != null
+      && Math.abs(Number(r.odds) - p.odds) < 0.015 && Math.abs(Number(r.stake) - slip.stake) <= Math.max(1, slip.stake * 0.01)) return true;
     if (p.kind === 'unknown' && p.match) return r.kind === 'unknown' && r.match_id === p.match.id && r.reason === p.reason;
     return t.length >= 12 && norm(r.text) === t;
   });
   if (!same) return p;
+  // posted again with the channel's mark («✅✅✅ Баланс марафона…»): its result goes to the first post
+  const mark = same.kind === 'bet' ? resultMark(post.text) ?? ownMark(post.text) : null;
+  if (mark && !(slip && slip.status !== 'pending')) {
+    await pool.query(`UPDATE tg_posts SET result = $3 WHERE handle = $1 AND post_id = $2 AND kind = 'bet' AND fixed_by IS NULL`, [handle, same.post_id, mark]);
+    return { kind: 'other', reason: 'Результат', repeatOf: same.post_id };
+  }
   // the same tip again with its result on the slip (won / lost): the result goes to the first post, this one is «Результат»
   if (p.kind === 'bet' && slip && (slip.status === 'won' || slip.status === 'lost' || slip.status === 'cashout' || slip.status === 'void')) {
     await applySlip(handle, same.post_id, slip, true, true);
