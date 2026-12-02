@@ -3,7 +3,7 @@ import { requireAuth, requireAdmin } from '../middleware/auth';
 import { pool } from '../db/client';
 import { getRisk, predictionDetail, predictionsReport, setRisk } from '../services/predictor';
 import { archiveStatus, refreshArchive } from '../services/archiveFeed';
-import { addMyBet, deleteMyBet, myBetsReport } from '../services/myBets';
+import { addMyBet, deleteMyBet, myBetsReport, setMyBank } from '../services/myBets';
 
 const pr = new Hono();
 
@@ -40,15 +40,24 @@ const audit = (c: { get: (k: 'user') => unknown }, action: string, target: strin
 };
 /** GET /api/admin/my-bets — «Мої ставки»: the bets, the bank, ROI, CLV, the advised ones against the others. */
 pr.get('/admin/my-bets', requireAuth, requireAdmin, async (c) => {
-  try { return c.json(await myBetsReport()); } catch (e) { return c.json({ error: (e as Error).message }, 500); }
+  try { return c.json(await myBetsReport((c.get('user') as { username: string }).username)); } catch (e) { return c.json({ error: (e as Error).message }, 500); }
 });
-/** POST /api/admin/my-bets {matchId, key, odds, stake} — «Я поставив». */
+/** PUT /api/admin/my-bank {bank, currency} — the admin's own bank (each admin / owner keeps theirs). */
+pr.put('/admin/my-bank', requireAuth, requireAdmin, async (c) => {
+  const b = await c.req.json().catch(() => null) as { bank?: number; currency?: string } | null;
+  try {
+    const v = await setMyBank((c.get('user') as { username: string }).username, { bank: Number(b?.bank), currency: String(b?.currency || 'UAH') });
+    audit(c, 'PUT', '/admin/my-bank', v);
+    return c.json(v);
+  } catch (e) { return c.json({ error: (e as Error).message }, 400); }
+});
+/** POST /api/admin/my-bets {matchId, key, odds, stake} | {legs: [{matchId, key, odds}] (2–10), stake} — «Я поставив» (ординар / експрес). */
 pr.post('/admin/my-bets', requireAuth, requireAdmin, async (c) => {
-  const b = await c.req.json().catch(() => null) as { matchId?: string; key?: string; odds?: number; stake?: number } | null;
-  if (!b?.matchId || !b.key) return c.json({ error: 'Порожній запит' }, 400);
+  const b = await c.req.json().catch(() => null) as { matchId?: string; key?: string; odds?: number; stake?: number; legs?: { matchId: string; key: string; odds: number }[] } | null;
+  if (!b || (!b.legs?.length && (!b.matchId || !b.key))) return c.json({ error: 'Порожній запит' }, 400);
   try {
     const u = c.get('user') as { username: string };
-    const bet = await addMyBet({ matchId: String(b.matchId), key: String(b.key), odds: Number(b.odds), stake: Number(b.stake) }, u.username);
+    const bet = await addMyBet({ matchId: b.matchId, key: b.key, odds: Number(b.odds), stake: Number(b.stake), legs: b.legs?.slice(0, 11).map((l) => ({ matchId: String(l.matchId), key: String(l.key), odds: Number(l.odds) })) }, u.username);
     audit(c, 'POST', '/admin/my-bets', bet);
     return c.json(bet);
   } catch (e) { return c.json({ error: (e as Error).message }, 400); }
@@ -56,7 +65,7 @@ pr.post('/admin/my-bets', requireAuth, requireAdmin, async (c) => {
 /** DELETE /api/admin/my-bets/:id */
 pr.delete('/admin/my-bets/:id', requireAuth, requireAdmin, async (c) => {
   const id = Number(c.req.param('id'));
-  if (!(await deleteMyBet(id))) return c.json({ error: 'Ставки немає' }, 404);
+  if (!(await deleteMyBet(id, (c.get('user') as { username: string }).username))) return c.json({ error: 'Ставки немає' }, 404);
   audit(c, 'DELETE', `/admin/my-bets/${id}`, {});
   return c.json({ ok: true });
 });

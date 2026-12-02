@@ -13,7 +13,7 @@ wk.get('/admin/weekly', requireAuth, requireAdmin, async (c) => {
   const to = new Date(Date.now() - w * 7 * DAY), from = new Date(to.getTime() - 7 * DAY);
   const inWeek = (d: string | null) => !!d && Date.parse(d) >= from.getTime() && Date.parse(d) < to.getTime();
   // my bets: those whose match was in the week
-  const mine = await myBetsReport();
+  const mine = await myBetsReport((c.get('user') as { username: string }).username);
   const myWeek = mine.bets.filter((b) => inWeek(b.start));
   // the predictor: its recommended bets settled in the week, how often the favourite won, Brier, CLV, the best and worst kind of bet
   const pr = (await pool.query<{ p1: string; winner: number; tip_key: string | null; tip_verdict: string | null; tip_coeff: string | null; close_coeff: string | null; tip_won: boolean | null; match_type: string | null }>(
