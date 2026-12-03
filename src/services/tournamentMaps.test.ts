@@ -19,4 +19,10 @@ describe('map scores on a tournament page', () => {
       <div class="brkts-popup">${row('9', 'Mirage', '13', '<span>6</span><span>3</span>', '<span>6</span><span>7</span>')}${row('', 'Dust II', '')}${row('', 'Nuke', '')}</div></div>`;
     expect(parseTournamentMaps(html)).toEqual([{ team1: 'Aurora Gaming', team2: 'Ninjas in Pyjamas', maps: [{ map: 'Mirage', score1: 9, score2: 13 }] }]);
   });
+  it('reads Dota games by Liquipedia\'s win marks (no map names, no round scores)', () => {
+    const g = (l: string, r: string, t: string) => `<div class="brkts-popup-body-grid-row"><div class="generic-label" data-label-type="${l}"></div><div class="brkts-popup-body-grid-row-detail">${t}</div><div class="generic-label" data-label-type="${r}"></div></div>`;
+    const html = `<div class="brkts-matchlist-match"><div class="brkts-matchlist-opponent" aria-label="OG"></div><div class="brkts-matchlist-opponent" aria-label="DO KONCA"></div>
+      <div class="brkts-popup">${g('result-loss', 'result-win', '85m50s')}${g('result-win', 'result-loss', '38m26s')}${g('result-empty', 'result-empty', '')}</div></div>`;
+    expect(parseTournamentMaps(html)).toEqual([{ team1: 'OG', team2: 'DO KONCA', maps: [{ map: 'Гра 1', score1: null, score2: null, winner: 2 }, { map: 'Гра 2', score1: null, score2: null, winner: 1 }] }]);
+  });
 });

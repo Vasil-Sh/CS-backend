@@ -70,19 +70,23 @@ export function tierOf($: cheerio.CheerioAPI, el: any): TipsGgMatch['tier'] {
 
 const CS_MAPS = ['Mirage', 'Inferno', 'Nuke', 'Ancient', 'Anubis', 'Dust2', 'Dust II', 'Train', 'Overpass', 'Vertigo', 'Cache', 'Cobblestone', 'Tuscan', 'Office', 'Italy'];
 /** Map-by-map scores on a Liquipedia match page: each map name with the two numbers in its row (team1 first). */
-export function parseMaps(html: string): { map: string; score1: number | null; score2: number | null }[] {
+export function parseMaps(html: string): { map: string; score1: number | null; score2: number | null; winner?: 1 | 2 }[] {
   const $ = cheerio.load(html);
-  const out: { map: string; score1: number | null; score2: number | null }[] = [];
+  const out: { map: string; score1: number | null; score2: number | null; winner?: 1 | 2 }[] = [];
   const seen = new Set<string>();
   // the popup layout (2026): a row per map — «main score · map · main score», half scores beside each
-  $('.brkts-popup-body-grid-row').each((_, row) => {
+  // and Liquipedia's win marks either side of the row («result-win» / «result-loss») — all a Dota game has
+  $('.brkts-popup-body-grid-row').each((i, row) => {
     const r = $(row), own = r.find('a[title]').toArray().map((a) => ($(a).attr('title') || '').trim());
     const map = CS_MAPS.find((x) => own.some((t) => t.toLowerCase() === x.toLowerCase()));
     const sc = r.find('.brkts-popup-body-detailed-scores-main-score').toArray().map((x) => $(x).text().trim());
-    if (!map || sc.length < 2) return;
-    const a = sc[0] === '' ? null : Number(sc[0]), b = sc[sc.length - 1] === '' ? null : Number(sc[sc.length - 1]);
-    if (a == null || b == null || !Number.isFinite(a) || !Number.isFinite(b) || a > 60 || b > 60) return;
-    out.push({ map, score1: a, score2: b });
+    const marks = r.children('[data-label-type]').toArray().map((x) => $(x).attr('data-label-type'));
+    const winner: 1 | 2 | undefined = marks[0] === 'result-win' || marks[marks.length - 1] === 'result-loss' ? 1 : marks[marks.length - 1] === 'result-win' || marks[0] === 'result-loss' ? 2 : undefined;
+    const a = sc.length >= 2 && sc[0] !== '' ? Number(sc[0]) : null, b = sc.length >= 2 && sc[sc.length - 1] !== '' ? Number(sc[sc.length - 1]) : null;
+    const scored = a != null && b != null && Number.isFinite(a) && Number.isFinite(b) && a <= 60 && b <= 60;
+    if (!scored && !winner) return;
+    if (!map && !winner) return;
+    out.push({ map: map || `Гра ${i + 1}`, score1: scored ? a : null, score2: scored ? b : null, ...(winner ? { winner } : {}) });
   });
   if (out.length) return out;
   $('a[title], span, div').each((_, el) => {
@@ -713,9 +717,9 @@ export async function fetchTournamentMaps(game: 'cs2' | 'dota2', page: string): 
 }
 
 /** Matches with map scores on a tournament page's HTML. */
-export function parseTournamentMaps(html: string): { team1: string; team2: string; maps: { map: string; score1: number | null; score2: number | null }[] }[] {
+export function parseTournamentMaps(html: string): { team1: string; team2: string; maps: { map: string; score1: number | null; score2: number | null; winner?: 1 | 2 }[] }[] {
   const $ = cheerio.load(html);
-  const out: { team1: string; team2: string; maps: { map: string; score1: number | null; score2: number | null }[] }[] = [];
+  const out: { team1: string; team2: string; maps: { map: string; score1: number | null; score2: number | null; winner?: 1 | 2 }[] }[] = [];
   $('.brkts-match, .brkts-matchlist-match').each((_, el) => {
     const opps = $(el).find('.brkts-opponent-entry, .brkts-matchlist-opponent');
     if (opps.length < 2) return;
@@ -730,16 +734,16 @@ export function parseTournamentMaps(html: string): { team1: string; team2: strin
 
 // ── Live CS2: map-by-map score from the match page or the tournament page (1 page every 3 min, in turns, waits the 31 s gap) ──
 const MAPS_EVERY_MS = 3 * 60_000;
-let lastMaps = 0, mapsTurn = 0;
+const lastMaps: Partial<Record<'cs2' | 'dota2', number>> = {}, mapsTurn: Record<'cs2' | 'dota2', number> = { cs2: 0, dota2: 0 };
 async function refreshMaps(game: 'cs2' | 'dota2'): Promise<void> {
-  if (game !== 'cs2' || Date.now() - lastMaps < MAPS_EVERY_MS || isOpen(LIQUIPEDIA_PARSER) || coolUntil > Date.now()) return;
+  if (Date.now() - (lastMaps[game] || 0) < MAPS_EVERY_MS || isOpen(LIQUIPEDIA_PARSER) || coolUntil > Date.now()) return;
   const data = mem[game]?.data || [];
   // the ticker cards (2026) carry no «Match:» link — then the tournament page, which lists every match with its maps
   const live = data.filter((m) => m.status === 'live' && (m.matchPage || m.tournamentPage));
   if (!live.length) return;
-  lastMaps = Date.now();
+  lastMaps[game] = Date.now();
   const pages = [...new Set(live.map((m) => m.matchPage || m.tournamentPage!))];
-  const page = pages[mapsTurn++ % pages.length];
+  const page = pages[mapsTurn[game]++ % pages.length];
   const html = await limited(async () => {
     try {
       const url = `https://liquipedia.net/${WIKI[game]}/api.php?${new URLSearchParams({ action: 'parse', page, format: 'json', prop: 'text' })}`;
@@ -750,7 +754,7 @@ async function refreshMaps(game: 'cs2' | 'dota2'): Promise<void> {
     } catch { return ''; }
   });
   if (!html) return;
-  const found: { m: TipsGgMatch; maps: { map: string; score1: number | null; score2: number | null }[] }[] = [];
+  const found: { m: TipsGgMatch; maps: { map: string; score1: number | null; score2: number | null; winner?: 1 | 2 }[] }[] = [];
   const onPage = live.filter((m) => (m.matchPage || m.tournamentPage) === page);
   if (onPage[0]?.matchPage === page) { const maps = parseMaps(html); if (maps.length) found.push({ m: onPage[0], maps }); }
   else {

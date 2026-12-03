@@ -62,7 +62,7 @@ export interface TipsGgMatch {
   /** Liquipedia match page («Match:ID_…») — where live map scores are read. */
   matchPage?: string;
   /** Map-by-map score (CS2 live/finished), team1 first. */
-  maps?: { map: string; score1: number | null; score2: number | null }[];
+  maps?: { map: string; score1: number | null; score2: number | null; winner?: 1 | 2 }[];
   /** Taken from a Liquipedia tournament page, not the ticker (the ticker's copy wins a duplicate). */
   fromPage?: boolean;
   /** Closed as finished by other sources agreeing for 2 h while Liquipedia was silent («cito+pandascore»). */

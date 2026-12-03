@@ -12,7 +12,7 @@ import { shortFor } from '../utils/teamAbbrev';
 import { ownMark } from './tgPostParser';
 
 type Res = 'Win' | 'Loss';
-export interface FeedMatch { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; status: string; score1: number | null; score2: number | null; maps?: { score1: number | null; score2: number | null }[]; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null; type?: string | null; tier?: string | null }
+export interface FeedMatch { id: string; game: 'cs2' | 'dota2'; team1: string; team2: string; start: string; status: string; score1: number | null; score2: number | null; maps?: { score1: number | null; score2: number | null; winner?: 1 | 2 }[]; coeff1?: number | null; coeff2?: number | null; matchPage?: string | null; tournamentPage?: string | null; type?: string | null; tier?: string | null }
 
 /** Today's / tomorrow's / live matches of our feed (the caches the matches screen reads). */
 /** Not finished 12 h after its start: the feed lost it — not «live» any more (its result comes from the history). */
@@ -67,9 +67,10 @@ async function mapScore(game: string, day: string, t1: string, t2: string, n: nu
   return null;
 }
 /** Map scores as winners: a map counts once one side has won it (13+ with a 2-round lead, or any map before the last one). */
-export function winnersFromScores(maps: { score1: number | null; score2: number | null }[], finished: boolean): (1 | 2)[] {
+export function winnersFromScores(maps: { score1: number | null; score2: number | null; winner?: 1 | 2 }[], finished: boolean): (1 | 2)[] {
   const out: (1 | 2)[] = [];
   maps.forEach((m, i) => {
+    if (m.winner) { out.push(m.winner); return; }
     if (m.score1 == null || m.score2 == null || m.score1 === m.score2) return;
     const last = i === maps.length - 1, hi = Math.max(m.score1, m.score2), lead = Math.abs(m.score1 - m.score2);
     if (!last || finished || (hi >= 13 && lead >= 2)) out.push(m.score1 > m.score2 ? 1 : 2);
@@ -199,8 +200,9 @@ export function decidedByLive(market: string, s1: number | null | undefined, s2:
 }
 /** Map n of a live series, once the series score counts it as played: the tip's pick won or lost it (null while unknown).
  *  «без ОТ»: past 13 rounds the map went to overtime — lost, whoever won. */
-export function mapDoneLive(maps: { score1: number | null; score2: number | null }[] | undefined, n: number, played: number, flip: boolean, noOT: boolean, pick: 1 | 2 | null): Res | null {
+export function mapDoneLive(maps: { score1: number | null; score2: number | null; winner?: 1 | 2 }[] | undefined, n: number, played: number, flip: boolean, noOT: boolean, pick: 1 | 2 | null): Res | null {
   const mp = maps?.[n - 1];
+  if (pick && mp?.winner && !noOT) return ((flip ? 3 - mp.winner : mp.winner) === pick ? 'Win' : 'Loss');
   if (!pick || played < n || !mp || mp.score1 == null || mp.score2 == null || mp.score1 === mp.score2) return null;
   const a = flip ? mp.score2 : mp.score1, c = flip ? mp.score1 : mp.score2;
   if (noOT && Math.max(a, c) > 13) return 'Loss';
@@ -244,7 +246,7 @@ function liveDecided(b: { matchId: string | null; team1: string; team2: string; 
   // a map already played (the series score counts it): its winner from the live round scores — CS2 only
   const mw = /^Map (\d) Winner( \(no OT\))?$/.exec(b.market);
   const side = b.pick ? (sameName(b.pick, b.team1) ? 1 : sameName(b.pick, b.team2) ? 2 : null) : null;
-  if (!res && mw && m.game === 'cs2' && b.pick) res = mapDoneLive(m.maps, Number(mw[1]), (s1 ?? 0) + (s2 ?? 0), o === -1, !!mw[2], side);
+  if (!res && mw && b.pick) res = mapDoneLive(m.maps, Number(mw[1]), (s1 ?? 0) + (s2 ?? 0), o === -1, !!mw[2], side);
   // no map scores yet: the series score alone tells it while one side has every map so far (1:0 after map 1, 2:0)
   if (!res && mw && !mw[2] && side) res = mapFromSeries(Number(mw[1]), s1 ?? 0, s2 ?? 0, side);
   const mr = /^Map (\d) (Total|Handicap) /.exec(b.market);
