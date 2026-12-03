@@ -15,7 +15,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import * as cheerio from 'cheerio';
-import { recordMaps, winnersFromScores } from './tgVerify';
+import { recordMaps, sameName, winnersFromScores } from './tgVerify';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { recordFailure, recordSuccess, isOpen } from './circuitBreaker';
@@ -74,6 +74,17 @@ export function parseMaps(html: string): { map: string; score1: number | null; s
   const $ = cheerio.load(html);
   const out: { map: string; score1: number | null; score2: number | null }[] = [];
   const seen = new Set<string>();
+  // the popup layout (2026): a row per map — «main score · map · main score», half scores beside each
+  $('.brkts-popup-body-grid-row').each((_, row) => {
+    const r = $(row), own = r.find('a[title]').toArray().map((a) => ($(a).attr('title') || '').trim());
+    const map = CS_MAPS.find((x) => own.some((t) => t.toLowerCase() === x.toLowerCase()));
+    const sc = r.find('.brkts-popup-body-detailed-scores-main-score').toArray().map((x) => $(x).text().trim());
+    if (!map || sc.length < 2) return;
+    const a = sc[0] === '' ? null : Number(sc[0]), b = sc[sc.length - 1] === '' ? null : Number(sc[sc.length - 1]);
+    if (a == null || b == null || !Number.isFinite(a) || !Number.isFinite(b) || a > 60 || b > 60) return;
+    out.push({ map, score1: a, score2: b });
+  });
+  if (out.length) return out;
   $('a[title], span, div').each((_, el) => {
     const own = $(el).children().length === 0 || el.tagName === 'a' ? ($(el).attr('title') || $(el).text()).trim() : '';
     const map = CS_MAPS.find((x) => x.toLowerCase() === own.toLowerCase());
@@ -717,38 +728,47 @@ export function parseTournamentMaps(html: string): { team1: string; team2: strin
   return out;
 }
 
-// ── Live CS2: map-by-map score from the match page (1 page every 5 min, in turns, waits the 31 s gap) ──
-const MAPS_EVERY_MS = 5 * 60_000;
+// ── Live CS2: map-by-map score from the match page or the tournament page (1 page every 3 min, in turns, waits the 31 s gap) ──
+const MAPS_EVERY_MS = 3 * 60_000;
 let lastMaps = 0, mapsTurn = 0;
 async function refreshMaps(game: 'cs2' | 'dota2'): Promise<void> {
   if (game !== 'cs2' || Date.now() - lastMaps < MAPS_EVERY_MS || isOpen(LIQUIPEDIA_PARSER) || coolUntil > Date.now()) return;
   const data = mem[game]?.data || [];
-  const live = data.filter((m) => m.status === 'live' && m.matchPage);
+  // the ticker cards (2026) carry no «Match:» link — then the tournament page, which lists every match with its maps
+  const live = data.filter((m) => m.status === 'live' && (m.matchPage || m.tournamentPage));
   if (!live.length) return;
   lastMaps = Date.now();
-  const pick = [0].map((i) => live[(mapsTurn + i) % live.length]).filter((m, i, a) => a.indexOf(m) === i);
-  mapsTurn += pick.length;
-  let got = 0;
-  for (const m of pick) {
-    const url = `https://liquipedia.net/${WIKI[game]}/api.php?${new URLSearchParams({ action: 'parse', page: m.matchPage!, format: 'json', prop: 'text' })}`;
-    const html = await limited(async () => {
-      try {
-        const res = await lpFetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
-        if (!res.ok) return '';
-        const json: any = await res.json();
-        return typeof json?.parse?.text === 'string' ? json.parse.text : json?.parse?.text?.['*'] || '';
-      } catch { return ''; }
-    });
-    const maps = html ? parseMaps(html) : [];
-    if (html && !maps.length) console.warn(`[liquipedia] ${m.matchPage}: no map scores parsed — ${describeHtml(html)}`);
-    if (maps.length) {
-      m.maps = maps; got++;
-      const w = winnersFromScores(maps, m.status === 'finished');
-      const sc = maps.slice(0, w.length).map((x) => [x.score1 ?? 0, x.score2 ?? 0] as [number, number]);
-      if (w.length) void recordMaps(game, (m.startDate || m.date || '').slice(0, 10), m.nameTeam1, m.nameTeam2, w, 'liquipedia', sc);
+  const pages = [...new Set(live.map((m) => m.matchPage || m.tournamentPage!))];
+  const page = pages[mapsTurn++ % pages.length];
+  const html = await limited(async () => {
+    try {
+      const url = `https://liquipedia.net/${WIKI[game]}/api.php?${new URLSearchParams({ action: 'parse', page, format: 'json', prop: 'text' })}`;
+      const res = await lpFetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip', Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
+      if (!res.ok) return '';
+      const json: any = await res.json();
+      return typeof json?.parse?.text === 'string' ? json.parse.text : json?.parse?.text?.['*'] || '';
+    } catch { return ''; }
+  });
+  if (!html) return;
+  const found: { m: TipsGgMatch; maps: { map: string; score1: number | null; score2: number | null }[] }[] = [];
+  const onPage = live.filter((m) => (m.matchPage || m.tournamentPage) === page);
+  if (onPage[0]?.matchPage === page) { const maps = parseMaps(html); if (maps.length) found.push({ m: onPage[0], maps }); }
+  else {
+    const list = parseTournamentMaps(html);
+    for (const m of onPage) {
+      const x = list.find((y) => sameName(y.team1, m.nameTeam1) && sameName(y.team2, m.nameTeam2)), r = x ? null : list.find((y) => sameName(y.team1, m.nameTeam2) && sameName(y.team2, m.nameTeam1));
+      if (x) found.push({ m, maps: x.maps });
+      else if (r) found.push({ m, maps: r.maps.map((y) => ({ map: y.map, score1: y.score2, score2: y.score1 })) });
     }
   }
-  if (got) persist(game, data, mem[game]?.at);
+  if (!found.length) { console.warn(`[liquipedia] ${page}: no map scores for ${onPage.length} live match(es) — ${describeHtml(html)}`); return; }
+  for (const { m, maps } of found) {
+    m.maps = maps;
+    const w = winnersFromScores(maps, m.status === 'finished');
+    const sc = maps.slice(0, w.length).map((x) => [x.score1 ?? 0, x.score2 ?? 0] as [number, number]);
+    if (w.length) void recordMaps(game, (m.startDate || m.date || '').slice(0, 10), m.nameTeam1, m.nameTeam2, w, 'liquipedia', sc);
+  }
+  persist(game, data, mem[game]?.at);
 }
 
 /** Matches for one game: from cache when fresher than 5 min, otherwise one (rate-limited) API call. */
