@@ -206,6 +206,11 @@ export function mapDoneLive(maps: { score1: number | null; score2: number | null
   if (noOT && Math.max(a, c) > 13) return 'Loss';
   return (a > c ? 1 : 2) === pick ? 'Win' : 'Loss';
 }
+/** Map n's winner from the live series score alone: known while one side has won every map so far (1:0, 2:0, 0:3…). */
+export function mapFromSeries(n: number, s1: number, s2: number, pick: 1 | 2): Res | null {
+  if (s1 + s2 < n || (s1 > 0 && s2 > 0)) return null;
+  return (s1 > 0 ? 1 : 2) === pick ? 'Win' : 'Loss';
+}
 /** A series handicap already decided by a live score: «+1.5» has won once the team took a map in a BO3 (it cannot lose by 2 any more),
  *  «−1.5» has lost once the other team took one. `mine`/`opp` — maps won so far; the format must be known. */
 export function handicapLive(line: number, mine: number, opp: number, type: string | null | undefined): Res | null {
@@ -240,6 +245,8 @@ function liveDecided(b: { matchId: string | null; team1: string; team2: string; 
   const mw = /^Map (\d) Winner( \(no OT\))?$/.exec(b.market);
   const side = b.pick ? (sameName(b.pick, b.team1) ? 1 : sameName(b.pick, b.team2) ? 2 : null) : null;
   if (!res && mw && m.game === 'cs2' && b.pick) res = mapDoneLive(m.maps, Number(mw[1]), (s1 ?? 0) + (s2 ?? 0), o === -1, !!mw[2], side);
+  // no map scores yet: the series score alone tells it while one side has every map so far (1:0 after map 1, 2:0)
+  if (!res && mw && !mw[2] && side) res = mapFromSeries(Number(mw[1]), s1 ?? 0, s2 ?? 0, side);
   const mr = /^Map (\d) (Total|Handicap) /.exec(b.market);
   if (!res && mr && m.game === 'cs2') res = mapRoundsLive(m.maps, Number(mr[1]), (s1 ?? 0) + (s2 ?? 0), o === -1, b.market, side);
   const hc = /^Handicap ([+-]\d+\.5)$/.exec(b.market);

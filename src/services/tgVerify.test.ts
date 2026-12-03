@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { winnersFromScores, sameName, placedLive } from './tgVerify';
+import { winnersFromScores, sameName, placedLive, mapFromSeries } from './tgVerify';
 import { psMapWinners } from './pandascoreFeed';
 import { abbreviations } from '../utils/teamAbbrev';
 
@@ -78,4 +78,17 @@ describe('how a channel marks its tips', () => {
   it('✅ and ❌ → both', () => expect(marksHabit(rows(8, 9, 0, 4, 5))).toBe('both'));
   it('✅ on every post (decoration) → nothing', () => expect(marksHabit(rows(9, 9, 5, 0, 5))).toBeNull());
   it('too few tips → nothing', () => expect(marksHabit(rows(3, 3, 0, 0, 2))).toBeNull());
+});
+
+describe('map winner from the live series score alone', () => {
+  it('1:0 after map 1 — the leader took it', () => {
+    expect(mapFromSeries(1, 0, 1, 2)).toBe('Win');
+    expect(mapFromSeries(1, 0, 1, 1)).toBe('Loss');
+  });
+  it('2:0 tells map 2 too; 1:1 tells nothing; a map not played yet is unknown', () => {
+    expect(mapFromSeries(2, 2, 0, 1)).toBe('Win');
+    expect(mapFromSeries(1, 1, 1, 1)).toBeNull();
+    expect(mapFromSeries(2, 1, 0, 1)).toBeNull();
+    expect(mapFromSeries(1, 0, 0, 1)).toBeNull();
+  });
 });
